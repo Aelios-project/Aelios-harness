@@ -6,7 +6,9 @@ is sent. The agent loop only uses this interface:
   image_part                  what an image is called in this API's transcript format (fills {image_part} in the prompt)
   user(parts)                 a user message from Responses-style parts (input_text / input_image)
   note(text)                  a harness note or status line; add_note(agent, text) appends one where the API allows
-  tool_result(call_id, text)  the result of one tool call
+  tool_result(call_id, text, image=None)
+                             the result of one tool call; image is a canonical
+                             {key, mime_type, data, number} attachment for read_image
   digest(resp)                (items to append, tool calls, reply text) from a normalized response
   open_calls(items)           call IDs that have no result yet (after an interrupt)
   pair_calls(items, text)     give every call without a result an error result in place (after a crash); returns count
@@ -21,6 +23,7 @@ Standard library only, except the Anthropic provider, which imports the official
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import json
@@ -173,6 +176,34 @@ def _data_url(url: str) -> tuple[str, str] | None:
     return head, data
 
 
+def _attachment_url(image: dict[str, Any] | None) -> str:
+    """The inline data URL for a canonical read_image attachment."""
+    if not isinstance(image, dict):
+        return ""
+    raw = image.get("image_url")
+    if isinstance(raw, dict):
+        raw = raw.get("url")
+    if isinstance(raw, str) and raw.startswith("data:"):
+        return raw
+    data = image.get("data")
+    if isinstance(data, str) and data.startswith("data:"):
+        return data
+    if isinstance(data, str):
+        try:
+            data = base64.b64decode(data, validate=False)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(data, (bytes, bytearray)):
+        return ""
+    mime = str(image.get("mime_type") or image.get("media_type") or image.get("mime") or "image/png")
+    encoded = base64.b64encode(bytes(data)).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _attachment_key(image: dict[str, Any] | None) -> str:
+    return str(image.get("key") or "") if isinstance(image, dict) else ""
+
+
 def _text(parts: Any) -> str:
     if isinstance(parts, str):
         return parts
@@ -190,6 +221,7 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+    tool_result_images = True
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -218,7 +250,14 @@ class Responses:
         items[:] = out
         return added
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+    def tool_result(self, call_id: str, output: str,
+                   image: dict[str, Any] | None = None) -> dict[str, Any]:
+        if image is not None:
+            url = _attachment_url(image)
+            if url:
+                content = [{"type": "input_text", "text": output},
+                           {"type": "input_image", "image_url": url, "detail": "auto"}]
+                return {"type": "function_call_output", "call_id": call_id, "output": content}
         return {"type": "function_call_output", "call_id": call_id, "output": output}
 
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
@@ -249,18 +288,23 @@ class Responses:
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
-        for it in items:
-            content = it.get("content")
-            if not isinstance(content, list):
-                continue
-            kept: list[dict[str, Any]] = []
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "input_image":
-                    removed += 1
-                    kept.append({"type": "input_text", "text": IMAGE_REMOVED})
-                else:
-                    kept.append(part)
-            it["content"] = kept
+
+        def clean(value: Any) -> Any:
+            nonlocal removed
+            if isinstance(value, list):
+                return [clean(part) for part in value]
+            if not isinstance(value, dict):
+                return value
+            if value.get("type") == "input_image":
+                removed += 1
+                return {"type": "input_text", "text": IMAGE_REMOVED}
+            out = dict(value)
+            for key in ("content", "output"):
+                if isinstance(out.get(key), (dict, list)):
+                    out[key] = clean(out[key])
+            return out
+
+        items[:] = [clean(it) for it in items]
         return removed
 
     def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
@@ -761,6 +805,7 @@ class Chat:
     api_base = ""                 # no default: set api_base for the service you use
     api_key_env = "OPENAI_API_KEY"
     image_part = "an image_url part"
+    tool_result_images = False
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         if all(p.get("type") == "input_text" for p in parts):
@@ -779,7 +824,13 @@ class Chat:
     def add_note(self, agent: Any, text: str) -> None:
         agent.items.append(self.note(text))
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+    def tool_result(self, call_id: str, output: str,
+                   image: dict[str, Any] | None = None) -> dict[str, Any]:
+        if image is not None:
+            key = _attachment_key(image)
+            marker = f"[picture follows key={key}]" if key else "[picture follows]"
+            return {"role": "tool", "tool_call_id": call_id,
+                    "content": f"{marker}\nThe picture is in the next message."}
         return {"role": "tool", "tool_call_id": call_id, "content": output}
 
     def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
@@ -811,16 +862,23 @@ class Chat:
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
-        for it in items:
-            if isinstance(it.get("content"), list):
-                new = []
-                for part in it["content"]:
-                    if isinstance(part, dict) and part.get("type") == "image_url":
-                        removed += 1
-                        new.append({"type": "text", "text": IMAGE_REMOVED})
-                    else:
-                        new.append(part)
-                it["content"] = new
+
+        def clean(value: Any) -> Any:
+            nonlocal removed
+            if isinstance(value, list):
+                return [clean(part) for part in value]
+            if not isinstance(value, dict):
+                return value
+            if value.get("type") == "image_url":
+                removed += 1
+                return {"type": "text", "text": IMAGE_REMOVED}
+            out = dict(value)
+            for key in ("content", "output"):
+                if isinstance(out.get(key), (dict, list)):
+                    out[key] = clean(out[key])
+            return out
+
+        items[:] = [clean(it) for it in items]
         return removed
 
     def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
@@ -1073,6 +1131,7 @@ class Anthropic:
     api_base = "https://api.anthropic.com"
     api_key_env = "ANTHROPIC_API_KEY"
     image_part = "an image block"
+    tool_result_images = True
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         content = []
@@ -1150,8 +1209,17 @@ class Anthropic:
                 points.append(i)
         return sorted(points)
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
-        return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]}
+    def tool_result(self, call_id: str, output: str,
+                   image: dict[str, Any] | None = None) -> dict[str, Any]:
+        content: Any = output
+        if image is not None:
+            url = _attachment_url(image)
+            parsed = _data_url(url)
+            if parsed:
+                content = [{"type": "text", "text": output},
+                           {"type": "image", "source": {"type": "base64",
+                                                        "media_type": parsed[0], "data": parsed[1]}}]
+        return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}]}
 
     @staticmethod
     def clean_block(block: dict[str, Any]) -> dict[str, Any]:

@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import __version__, brand, cli, export, hooks, inputs, meter, session, style, tui, usercommands
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, media, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotError, Snapshots
 
@@ -1380,7 +1380,7 @@ class Interactive:
             snap.wait()
 
     def add_image(self, data: bytes, label: str) -> str:
-        limit = int(self.agent.cfg.get("image_max_bytes") or 4_000_000)
+        limit = max(int(self.agent.cfg.get("image_max_bytes") or 0), media.SOURCE_MAX_BYTES)
         if not image_mime(data):
             self.flash(f"{label} is not a png, jpeg, gif or webp image")
             return ""
@@ -1640,7 +1640,8 @@ class Interactive:
                 label, data = self.images[n]
                 images.append((label, data))
                 labels.append(f"[Image #{n}] {label} · {size_text(len(data))}")
-        found, problems = inputs.find_images(text, self.cwd, int(self.agent.cfg.get("image_max_bytes") or 4_000_000))
+        found, problems = inputs.find_images(text, self.cwd, max(
+            int(self.agent.cfg.get("image_max_bytes") or 0), media.SOURCE_MAX_BYTES))
         for path, _ in found:
             data = path.read_bytes()
             images.append((path.name, data))

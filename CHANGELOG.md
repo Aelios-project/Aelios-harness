@@ -14,6 +14,9 @@ All notable changes to Freehand are recorded here. The format follows
 - Harness sessions now keep commands that pass their wait timeout alive as background jobs. The `job` tool lists
   them, reads incremental output with a byte cursor, and stops their process groups. State and logs live under
   `$FREEHAND_HOME/jobs`.
+- Harness sessions can open local images or stored media keys with `read_image`. Images are sniffed by magic bytes,
+  resized before sending when needed, summarized by the model in hidden `<pic-summary>` blocks, and folded to stable
+  text placeholders after the turn so later requests do not carry base64 payloads.
 
 ### Fixed
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before

@@ -3658,7 +3658,7 @@ function attach(files, asPaths = false) {
     }
     const read = { key, name: file.name || "image", image };
     attachmentReads.push(read);
-    const limit = image ? 4e6 : TEXT_MAX;
+    const limit = image ? 20e6 : TEXT_MAX;
     if (file.size > limit) { read.error = `Too large · limit ${fileSize(limit)}`; continue; }
     if (image && images.length + pendingAttachments().filter((r) => r.image).length > 8) {
       read.error = "Eight images at most";

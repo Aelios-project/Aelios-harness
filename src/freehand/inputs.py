@@ -159,7 +159,8 @@ class InputCompleter(Completer):
                 yield Completion("@" + path, start_position=-len(word), display=path)
 
 
-def find_images(text: str, cwd: Path, max_bytes: int = 4_000_000) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
+def find_images(text: str, cwd: Path,
+                 max_bytes: int = 20_000_000) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
     """Image files named in a message (dragged into the terminal, quoted, or typed). Returns the images that were
     read, as (path, input_image part), and a note for each named image that could not be attached."""
     images: list[tuple[Path, dict[str, Any]]] = []

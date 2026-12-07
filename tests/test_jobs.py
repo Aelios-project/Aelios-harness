@@ -40,12 +40,12 @@ def test_new_sessions_enable_coding_tools_while_runtime_only_keeps_bash():
     config = session.new_config(Path.cwd(), interactive=True)
     assert config["harness_tools"] is True
     assert [spec["name"] for spec in tool_specs("someone")] == ["bash"]
-    assert [spec["name"] for spec in tool_specs("someone", harness_tools=True)] == ["bash", "job"]
+    assert [spec["name"] for spec in tool_specs("someone", harness_tools=True)] == ["bash", "job", "read_image"]
 
 
 def test_timeout_keeps_command_running_and_records_final_exit_and_full_log(tmp_path):
     _, agent = make_agent(tmp_path)
-    assert [spec["name"] for spec in agent.tools] == ["bash", "job"]
+    assert [spec["name"] for spec in agent.tools] == ["bash", "job", "read_image"]
     started = time.monotonic()
     result = agent.tool_bash(
         {"command": "printf 'first-%s\\n' line; sleep 2; printf 'second-%s\\n' line; exit 7", "timeout_s": 1}, 1)

@@ -319,7 +319,7 @@ def test_a_model_that_another_api_serves_is_picked_through_the_gateway(tmp_path,
         claude2.close()
     first_req = claude2.requests[0]
     assert first_req["model"] == "my-gateway-claude-opus-5-5"
-    assert "add it as an image block to" in first_req["system"]
+    assert "read_image(path_or_key, question?)" in first_req["system"]
     assert "was converted to" not in json.dumps(first_req["messages"])
 
 

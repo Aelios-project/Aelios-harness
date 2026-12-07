@@ -62,8 +62,8 @@ def themed(page: bytes) -> bytes:
 # app beside the command line) would sign the first one's pages out.
 COOKIE = "freehand_token_{port}"
 PING_S = 15.0                  # a comment line this often keeps an idle event stream open through proxies and sleeps
-BODY_MAX = 64_000_000          # a message may carry a few images
-IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one image
+BODY_MAX = 256_000_000         # a message may carry several original images
+IMAGE_MAX = 20_000_000         # original bytes accepted; the runtime shrinks what it sends
 FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
@@ -1064,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
                     except (binascii.Error, ValueError, AttributeError):
                         raise ApiError(400, "An image could not be read.") from None
                     if len(raw) > IMAGE_MAX:
-                        raise ApiError(413, f"{img.get('name') or 'An image'} is larger than 4 MB.")
+                        raise ApiError(413, f"{img.get('name') or 'An image'} is larger than 20 MB.")
                     images.append((str(img.get("name") or "image"), raw))
                 images += hub.pictures(c, data.get("pictures"))       # kept with the session: sent once more
                 mode = data.get("mode", "steer")

@@ -540,7 +540,7 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
         gpt.close()
         claude.close()
     body = claude.requests[0]
-    assert body["model"] == "claude-opus-5-5" and "add it as an image block to" in body["system"]
+    assert body["model"] == "claude-opus-5-5" and "read_image(path_or_key, question?)" in body["system"]
     msgs = body["messages"]
     tool_use = [b for m in msgs if m["role"] == "assistant" for b in m["content"] if b.get("type") == "tool_use"]
     assert tool_use and tool_use[0]["id"] == "call_bash_1"
@@ -548,7 +548,7 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
     assert '"tool_result"' in sent and "was converted to the Anthropic Messages API format" in sent
     assert "encrypted_content" not in sent and "reasoning" != msgs[0].get("type")
     back = gpt.requests[-1]
-    assert "add it as an input_image part to" in back["instructions"]
+    assert "read_image(path_or_key, question?)" in back["instructions"]
     assert any(i.get("type") == "function_call" and i["call_id"] == "call_bash_1" for i in back["input"])
     assert "Claude here." in json.dumps(back["input"]) and "converted to the OpenAI Responses API format" in json.dumps(back["input"])
     assert json.loads((d / "config.json").read_text())["provider"] == "openai-responses"

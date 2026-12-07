@@ -58,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import media as _media
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -67,11 +68,17 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import media as _media  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 
 VERSION = "0.1.0"
+IMAGE_VIEWING_LEGACY = ("To view an image, add it as {image_part} to {transcript_path}; "
+                        "you will see it on the next turn.")
+IMAGE_VIEWING_HARNESS = ("To view a local image or reopen a stored picture, call "
+                         "read_image(path_or_key, question?). The picture is available for that turn only; "
+                         "use its 32-hex key in a later turn if you need it again.")
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -211,7 +218,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bash_timeout_s": 120,
     "harness_tools": False,
     "tool_output_max_chars": 40000,
-    "image_max_bytes": 4000000,
+    "image_max_bytes": 20000000,
     "status_line": True,
     "max_turns": 1000,
     "max_cost_usd": None,
@@ -245,10 +252,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is backgrounded in harness sessions, or killed in "
                            "runtime-only sessions (bash may pass timeout_s per call)",
-        "harness_tools": "whether native coding tools such as job are available; session.new_config enables these",
+        "harness_tools": "whether native coding tools such as job and read_image are available; "
+                          "session.new_config enables these",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
-        "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
+        "image_max_bytes": "largest original image file accepted from the person's message before preprocessing; "
+                          "anything sent is resized to at most 1568px and 3.75MB",
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "the loop stops after this many turns",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
@@ -272,7 +281,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 def tool_specs(user: str = "root", harness_tools: bool = False) -> list[dict[str, Any]]:
-    """Model tools. Runtime-only sessions keep the one bash tool; coding sessions also get native job control."""
+    """Model tools. Runtime-only sessions keep the one bash tool; coding sessions also get job and read_image."""
     specs = _tool_specs(user, harness_tools=harness_tools)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
@@ -313,6 +322,26 @@ def tool_specs(user: str = "root", harness_tools: bool = False) -> list[dict[str
                     "all_sessions": {"type": "boolean", "description": "list jobs from every session"},
                 },
                 "required": ["action"],
+                "additionalProperties": False,
+            },
+        })
+        specs.append({
+            "type": "function",
+            "name": "read_image",
+            "description": (
+                "Open a local image by path or reopen a stored 32-hex media key from an earlier picture placeholder. "
+                "The image is sent only for this turn. Use question to say what to inspect; the result gives the "
+                "picture number and key needed for the reply's pic-summary block. Supports PNG, JPEG, GIF, and WebP; "
+                "oversized images are shrunk before sending."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path_or_key": {"type": "string",
+                                    "description": "a local image path or a 32-hex key from a picture placeholder"},
+                    "question": {"type": "string", "description": "what to look for in the picture"},
+                },
+                "required": ["path_or_key"],
                 "additionalProperties": False,
             },
         })
@@ -416,7 +445,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -434,6 +463,10 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     t = args.get("timeout_s") if name == "bash" else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return "bash: timeout_s must be a number of seconds; nothing was run"
+    if name == "read_image":
+        question = args.get("question")
+        if question is not None and not isinstance(question, str):
+            return "read_image: question must be a string; nothing was run"
     if name == "job":
         action = args.get("action")
         if action not in ("list", "read", "stop"):
@@ -794,6 +827,11 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self.media_store = _media.MediaStore()
+        self._media_active = False
+        self._media_records: list[dict[str, Any]] = []
+        self._media_counter = 0
+        self._pic_filter = _media.PicSummaryFilter()
         self.job_store = _jobs.JobStore(session_id=self.h.name)   # no I/O until a command outlives its wait
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -921,6 +959,11 @@ class Agent:
         """The terminal interface's text-only inbox."""
         return [text for text, _ in self.take_pending()]
 
+    def _emit_stream(self, kind: str, data: dict[str, Any]) -> None:
+        if self.stream_listener:
+            self.stream_listener(kind, data)
+        self.observe("stream", event=kind, data=data)
+
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
         if self._compacting:
@@ -932,9 +975,20 @@ class Agent:
             # A failed attempt's thoughts must not reappear after reloading the conversation.
             self._pending_summaries.append(self._summary[:20000])
             self._summary = ""
-        if self.stream_listener:
-            self.stream_listener(kind, data)
-        self.observe("stream", event=kind, data=data)
+        if kind == "response.created":
+            self._pic_filter = _media.PicSummaryFilter()
+        elif kind == "response.output_item.added" and (data.get("item") or {}).get("type") == "message":
+            self._pic_filter = _media.PicSummaryFilter()
+        elif kind == "response.output_text.delta":
+            filtered = self._pic_filter.push(str(data.get("delta") or ""))
+            data = {**data, "delta": filtered}
+        elif kind in ("response.output_item.done", "response.completed"):
+            rest = self._pic_filter.end()
+            if rest:
+                self._emit_stream("response.output_text.delta", {"delta": rest})
+            if kind == "response.completed":
+                self._pic_filter = _media.PicSummaryFilter()
+        self._emit_stream(kind, data)
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
@@ -970,7 +1024,9 @@ class Agent:
             p.write_bytes(raw)
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+        viewing = IMAGE_VIEWING_HARNESS if self.cfg.get("harness_tools") else IMAGE_VIEWING_LEGACY
+        self.prompt = (raw.decode("utf-8").replace("{image_viewing}", viewing)
+                       .replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
@@ -1205,6 +1261,7 @@ class Agent:
         limit = self._retry_limit("request_max_retries")
         for attempt in range(limit + 1):
             self._check_cancel()
+            self._pic_filter = _media.PicSummaryFilter()
             try:
                 return self._send_once(token, kind)
             except _providers.HTTPStatusError as exc:
@@ -1531,6 +1588,121 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
+    # ---- media --------------------------------------------------------------------------------------------------- #
+    def _begin_media_turn(self, start: int) -> None:
+        self._media_active = True
+        self._media_records = []
+        self._media_counter = 0
+        self._media_start = max(0, int(start))
+
+    def _remember_prepared(self, prepared: Any) -> dict[str, Any]:
+        self._media_counter += 1
+        record = {"key": prepared.key, "digest": hashlib.sha256(prepared.data).hexdigest(),
+                  "number": self._media_counter}
+        self._media_records.append(record)
+        return record
+
+    @staticmethod
+    def _part_like(prepared: Any, original: dict[str, Any]) -> dict[str, Any]:
+        kind = original.get("type")
+        if kind == "image":
+            return {"type": "image", "source": {"type": "base64", "media_type": prepared.mime_type,
+                                                "data": base64.b64encode(prepared.data).decode("ascii")}}
+        if kind == "image_url":
+            return {"type": "image_url", "image_url": {"url": prepared.data_url}}
+        return prepared.part()
+
+    def _prepare_part(self, part: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+        data = _media.part_bytes(part)
+        if data is None:
+            return part
+        try:
+            prepared = self.media_store.prepare(data, name=name)
+        except _media.MediaError as exc:
+            text = f"[harness] the attached image could not be prepared: {exc}"
+            return {"type": "text" if part.get("type") in ("image", "image_url") else "input_text", "text": text}
+        self._remember_prepared(prepared)
+        return self._part_like(prepared, part)
+
+    def _prepare_user_images(self, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        prepared: list[dict[str, Any]] = []
+        for part in images:
+            if isinstance(part, dict) and part.get("type") in ("input_image", "image", "image_url"):
+                prepared.append(self._prepare_part(part))
+            else:
+                prepared.append(part)
+        return prepared
+
+    def _prepare_current_user_item(self) -> None:
+        """Direct API users may append an image before calling run_turn, as submit does."""
+        if self._media_records or not self.items:
+            return
+        item = self.items[-1]
+        content = item.get("content") if isinstance(item, dict) else None
+        is_user = item.get("role") == "user" and item.get("type") in (None, "message")
+        if is_user and isinstance(content, list) and any(
+                isinstance(p, dict) and p.get("type") in ("input_image", "image", "image_url") for p in content):
+            item["content"] = self._prepare_user_images(content)
+            self._media_start = len(self.items) - 1
+
+    def _fold_current_turn(self, reply: str) -> int:
+        if not self._media_active:
+            return 0
+        if not self._media_records:
+            self._media_active = False
+            return 0
+        summaries = _media.pic_summaries(reply)
+        by_digest: dict[str, list[dict[str, Any]]] = {}
+        for record in self._media_records:
+            by_digest.setdefault(record["digest"], []).append(record)
+
+        def replacement(digest: str) -> str | None:
+            queue = by_digest.get(digest)
+            if not queue:
+                return None
+            record = queue.pop(0)
+            number = int(record["number"])
+            if number in summaries:
+                return _media.picture_placeholder(str(record["key"]), number)
+            return _media.picture_fallback(str(record["key"]), number)
+
+        changed = _media.fold_image_parts(self.items[self._media_start:], replacement)
+        self.journal("image_fold", images=len(self._media_records), folded=changed,
+                     summaries=len(summaries))
+        self._media_records = []
+        self._media_active = False
+        return changed
+
+    def tool_read_image(self, args: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        raw = str(args.get("path_or_key") or args.get("path") or args.get("key") or "").strip()
+        question = str(args.get("question") or "").strip()
+        if not raw:
+            return "read_image: path_or_key is required (a local path or a 32-hex media key)", None
+        try:
+            if _media.KEY_RE.fullmatch(raw):
+                prepared = self.media_store.prepare_key(raw)
+                name = str(prepared.metadata_path.stem)
+            else:
+                path = Path(raw.removeprefix("file://")).expanduser()
+                if not path.is_absolute():
+                    path = Path(self.cfg.get("workdir") or ".") / path
+                if not path.is_file():
+                    return f"read_image: no image file at {path}", None
+                prepared = self.media_store.prepare(path.read_bytes(), name=path.name)
+                name = path.name
+        except (OSError, _media.MediaError) as exc:
+            return f"read_image: {exc}", None
+        record = self._remember_prepared(prepared)
+        number = int(record["number"])
+        lines = [f"[read_image key={prepared.key} picture={number}]",
+                 f"Source: {name}", f"Format: {prepared.mime_type}",
+                 "The picture is available only in this turn. End your reply with "
+                 f"<pic-summary n=\"{number}\">...</pic-summary> for it."]
+        if question:
+            lines.insert(1, f"Question: {question}")
+        return "\n".join(lines), prepared.attachment(number)
+
+    # ---- tools --------------------------------------------------------------------------------------------------- #
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
@@ -1790,8 +1962,10 @@ class Agent:
             self.sync()
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
             self.flush_notes()
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-            self.journal("user", text=text, images=len(images or []))
+            self._begin_media_turn(len(self.items))
+            images = self._prepare_user_images(list(images or []))
+            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+            self.journal("user", text=text, images=len(images))
             self.meta["status"] = "running"
             self.save_transcript()
             status, summary = self.run_turn(interactive=True)
@@ -1820,6 +1994,9 @@ class Agent:
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
+        if not self._media_active:
+            self._begin_media_turn(len(self.items))
+            self._prepare_current_user_item()
         while True:
             m = self.meta
             if m["turn"] >= int(self.cfg.get("max_turns") or 10**9):
@@ -1830,6 +2007,7 @@ class Agent:
             self.load_transcript_if_edited()
             self.flush_notes()
             for text, images in self.take_pending():
+                images = self._prepare_user_images(list(images))
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
@@ -1936,12 +2114,13 @@ class Agent:
                 continue
             empty_replies = 0
             if progress is not None:
-                progress.observe(reply)
+                progress.observe(_media.without_pic_summaries(reply))
             self.items.extend(new_items)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
+            display_reply = _media.without_pic_summaries(reply)
             if reply:
-                self.journal("assistant", text=reply)
+                self.journal("assistant", text=display_reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
             for k, call in enumerate(calls, 1):
@@ -1958,12 +2137,15 @@ class Agent:
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                attachment = None
                 if result is None:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
                         elif name == "job" and self.cfg.get("harness_tools"):
                             result = self.tool_job(args)
+                        elif name == "read_image" and self.cfg.get("harness_tools"):
+                            result, attachment = self.tool_read_image(args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -1971,10 +2153,23 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                self.items.append(self.provider.tool_result(call.get("call_id"), result, image=attachment))
+                if attachment is not None and not getattr(self.provider, "tool_result_images", False):
+                    key = str(attachment.get("key") or "")
+                    number = int(attachment.get("number") or 0)
+                    follow = (f"[read_image key={key} picture={number}]\n{result}\n"
+                              "The picture follows in this message for the current turn only.")
+                    self.items.append(self.provider.user([
+                        {"type": "input_text", "text": follow},
+                        {"type": "input_image", "image_url": _media.data_url(
+                            str(attachment.get("mime_type") or "image/png"), attachment.get("data") or b""),
+                         "detail": "auto"},
+                    ]))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
+            if not calls and resp.get("status") != "incomplete":
+                self._fold_current_turn(reply)
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
             self.save_transcript()
@@ -1982,7 +2177,7 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
-                return ("replied" if interactive else "done"), reply
+                return ("replied" if interactive else "done"), display_reply
 
 
 def main() -> int:

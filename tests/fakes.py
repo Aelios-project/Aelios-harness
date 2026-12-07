@@ -138,7 +138,10 @@ def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
 
 
 def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:
-    return PROMPT.read_text().replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part)
+    viewing = ("To view an image, add it as {image_part} to {transcript_path}; "
+               "you will see it on the next turn.")
+    return (PROMPT.read_text().replace("{image_viewing}", viewing)
+            .replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part))
 
 
 def transcript(h: Path):
