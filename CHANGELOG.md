@@ -6,6 +6,14 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A native `edit` tool replaces one exact occurrence of `old_string` in a UTF-8 text file. It requires exactly one
+  match, keeps line endings and file permissions, and writes atomically, so a failed edit leaves the original file
+  untouched. It waits for the turn's snapshot, which keeps `/undo` and `/rewind` working.
+- A native `grep` tool backed by the pinned `sift-light@1.1.2-2` stdio MCP server. It exposes only ordinary exact
+  search with strict scope, never loading embeddings or semantic features. It requires Node.js 22.19+ and is
+  disabled with `"grep": {"enabled": false}`.
+
 ### Fixed
 - Resumed sessions keep images that were already in the transcript instead of replacing them with a picture placeholder.
   Chat Completions requests also omit the default `detail: auto` on converted Responses images, matching the exact

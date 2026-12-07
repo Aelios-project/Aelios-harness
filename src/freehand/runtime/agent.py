@@ -64,6 +64,8 @@ try:                                   # imported as freehand.runtime.agent
     from . import calltrace as _trace
     from . import media as _media
     from . import memory as _memory
+    from . import edit as _edit
+    from . import grep as _grep
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -77,6 +79,8 @@ except ImportError:                    # run as a script (container mode): its o
     import calltrace as _trace  # noqa: E402
     import media as _media  # noqa: E402
     import memory as _memory  # noqa: E402
+    import edit as _edit  # noqa: E402
+    import grep as _grep  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -228,6 +232,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "memory": dict(_memory.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "grep": dict(_grep.DEFAULTS),
     "harness_tools": False,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 20000000,
@@ -266,6 +271,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is backgrounded in harness sessions, or killed in "
                            "runtime-only sessions (bash may pass timeout_s per call)",
+        "grep": "native grep settings: enabled, package (the pinned sift-light MCP package) and timeout_s; "
+                "enabled false removes the grep tool",
         "harness_tools": "whether native coding tools such as job and read_image are available; "
                           "session.new_config enables these",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
@@ -295,8 +302,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 def tool_specs(user: str = "root", harness_tools: bool = False,
-               memory_tools: bool = False) -> list[dict[str, Any]]:
-    """Model tools. Runtime-only sessions keep one bash; coding sessions add job/read_image and native memory."""
+               memory_tools: bool = False, grep_tool: bool = False) -> list[dict[str, Any]]:
+    """Model tools. Runtime-only sessions keep one bash; coding sessions add job/read_image/edit/grep and memory."""
     specs = _tool_specs(user, harness_tools=harness_tools)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
@@ -360,6 +367,63 @@ def tool_specs(user: str = "root", harness_tools: bool = False,
                 "additionalProperties": False,
             },
         })
+        specs.append({
+            "type": "function",
+            "name": "edit",
+            "description": (
+                "Replace one exact occurrence of old_string with new_string in a UTF-8 text file. The old_string must "
+                "match exactly and occur exactly once in the whole file; zero or multiple matches return an error and "
+                "leave the file unchanged. There is no regex, fuzzy matching or replace_all. The edit waits for the "
+                "turn's file snapshot, so /undo and /rewind can restore it. Relative paths use the workdir."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "the text file to edit"},
+                    "old_string": {"type": "string", "description": "non-empty exact text to find once"},
+                    "new_string": {"type": "string", "description": "the replacement text (may be empty)"},
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": False,
+            },
+        })
+        if grep_tool:
+            specs.append({
+                "type": "function",
+                "name": "grep",
+                "description": (
+                    "Search local files with sift-light's exact search. pattern is a regex unless literal=true. path "
+                    "limits the search to one file or directory; glob accepts one glob or a list of globs; "
+                    "ignore_case=true makes matching insensitive; context adds 0-20 surrounding lines; limit caps "
+                    "matches (1-100). A new search always uses strict scope (no parent-directory expansion). To "
+                    "continue a previous result, pass only its cursor. Ordinary exact search does not load "
+                    "embeddings. Requires Node.js 22.19+."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "the text or regex to find"},
+                        "path": {"type": "string", "description": "a file or directory to search"},
+                        "glob": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
+                            "description": "one glob or a list of globs, e.g. '*.py' or ['src/**', '*.md']",
+                        },
+                        "literal": {"type": "boolean", "description": "true matches pattern as exact text"},
+                        "ignore_case": {"type": "boolean", "description": "true for case-insensitive matching"},
+                        "context": {"type": "integer", "minimum": 0, "maximum": 20,
+                                    "description": "surrounding lines to include (0-20)"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100,
+                                  "description": "maximum matches per page (1-100)"},
+                        "cursor": {"type": "string",
+                                   "description": "continuation cursor from a previous grep result"},
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": False,
+                },
+            })
         if memory_tools:
             specs.extend(_memory.tool_specs())
     return specs
@@ -446,6 +510,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 
 REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
+                 "edit": ("path", "old_string", "new_string"), "grep": ("pattern",),
                  "recall": ("query",), "get_entry": ("id",), "search_chat": ("query",),
                  "edit_entry": ("id",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
@@ -459,7 +524,9 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
     if not isinstance(args, dict):
         return f"{name}: arguments must be a JSON object; nothing was run"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
+    # A grep cursor continues a retained search and travels alone; pattern is required only for a new search.
+    required = () if name == "grep" and "cursor" in args else REQUIRED_ARGS.get(str(name), ())
+    missing = [k for k in required if not isinstance(args.get(k), str)]
     if missing:
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
     t = args.get("timeout_s") if name == "bash" else None
@@ -469,6 +536,32 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
         question = args.get("question")
         if question is not None and not isinstance(question, str):
             return "read_image: question must be a string; nothing was run"
+    if name == "edit":
+        if args.get("old_string") == "":
+            return "edit: old_string must not be empty; nothing was run"
+    if name == "grep":
+        cursor = args.get("cursor")
+        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+            return "grep: cursor must be a non-empty string; nothing was run"
+        if cursor is None and (not isinstance(args.get("pattern"), str) or not args.get("pattern")):
+            return "grep: pattern must be a non-empty string; nothing was run"
+        for key in ("path", "pattern"):
+            value = args.get(key)
+            if value is not None and not isinstance(value, str):
+                return f"grep: {key} must be a string; nothing was run"
+        glob = args.get("glob")
+        if glob is not None and not (isinstance(glob, str)
+                                     or (isinstance(glob, list) and all(isinstance(g, str) for g in glob))):
+            return "grep: glob must be a string or a list of strings; nothing was run"
+        for key in ("literal", "ignore_case"):
+            value = args.get(key)
+            if value is not None and not isinstance(value, bool):
+                return f"grep: {key} must be true or false; nothing was run"
+        for key, low, high in (("context", 0, 20), ("limit", 1, 100)):
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                      or not low <= value <= high):
+                return f"grep: {key} must be an integer from {low} to {high}; nothing was run"
     if name == "job":
         action = args.get("action")
         if action not in ("list", "read", "stop"):
@@ -897,11 +990,14 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         return tool_specs(self.user, harness_tools=bool(self.cfg.get("harness_tools")),
-                          memory_tools=self._memory_enabled())
+                          memory_tools=self._memory_enabled(), grep_tool=self._grep_enabled())
 
     # ---- native Aelios Lite memory ------------------------------------------------------------------------------ #
     def _memory_options(self) -> dict[str, Any]:
         return _memory.settings(self.cfg)
+
+    def _grep_enabled(self) -> bool:
+        return _grep.settings(self.cfg).get("enabled") is True
 
     def _memory_enabled(self) -> bool:
         return self._memory_options().get("enabled") is True
@@ -2284,6 +2380,35 @@ class Agent:
             lines.insert(1, f"Question: {question}")
         return "\n".join(lines), prepared.attachment(number)
 
+    def tool_edit(self, args: dict[str, Any]) -> str:
+        """The native edit tool's thin entry point; exact-match validation and atomic writes live in edit.py."""
+        raw = args.get("path")
+        old_string = args.get("old_string")
+        new_string = args.get("new_string")
+        if not isinstance(raw, str) or not raw.strip():
+            return "edit: path is required"
+        if not isinstance(old_string, str) or not isinstance(new_string, str):
+            return "edit: path, old_string and new_string are required"
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = Path(self.cfg.get("workdir") or ".") / path
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):   # no edit before the snapshot it could be undone to
+            self._check_cancel()
+        try:
+            info = _edit.edit(path, old_string, new_string)
+        except _edit.EditError as exc:
+            return f"edit: {exc}"
+        old_lines, new_lines = int(info["old_lines"]), int(info["new_lines"])
+        old_label = "line" if old_lines == 1 else "lines"
+        new_label = "line" if new_lines == 1 else "lines"
+        return (f"edit: {info['path']}:{info['line']}: replaced {old_lines} {old_label} "
+                f"with {new_lines} {new_label}")
+
+    def tool_grep(self, args: dict[str, Any]) -> str:
+        """The native grep tool's thin entry point; sift-light MCP lifecycle and mapping live in grep.py."""
+        return _grep.search(args, self.cfg, self.cfg.get("workdir") or ".")
+
     # ---- tools --------------------------------------------------------------------------------------------------- #
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
@@ -2830,6 +2955,10 @@ class Agent:
                             result = self.tool_job(args)
                         elif name == "read_image" and self.cfg.get("harness_tools"):
                             result, attachment = self.tool_read_image(args)
+                        elif name == "edit" and self.cfg.get("harness_tools"):
+                            result = self.tool_edit(args)
+                        elif name == "grep" and self.cfg.get("harness_tools") and self._grep_enabled():
+                            result = self.tool_grep(args)
                         elif name in _memory.TOOL_NAMES and self.cfg.get("harness_tools") and self._memory_enabled():
                             result = self.tool_memory(name, args)
                         else:

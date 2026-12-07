@@ -46,6 +46,22 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
+### Native edit and grep
+
+Coding sessions have a native `edit` tool and a `grep` tool. `edit` needs no configuration. `grep` is configured
+under one key:
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `grep` | object | `{"enabled": true, "package": "sift-light@1.1.2-2", "timeout_s": 120}` | see below |
+
+`enabled: false` removes the grep tool. `package` is the pinned sift-light MCP package, and `timeout_s` is the
+request timeout.
+
+`grep` runs `npx -y --package <package> sift-light-mcp --stdio` and requires Node.js 22.19+ with `node` and `npx` on
+`PATH`. It uses ordinary exact search only; vector, concept, hybrid, semantic judge and media features are not
+enabled. Searches use strict scope and are bounded by `tool_output_max_chars`.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,
@@ -450,8 +466,8 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 Each session directory has a `config.json` with the settings it runs with, copied from the above when it is
 created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 ([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
-`pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
-one session only.
+`pricing_per_token`, `context_window`, `tool_output_max_chars`, `grep` and `writable_roots`. Edit it between runs to
+change one session only.
 
 `max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn

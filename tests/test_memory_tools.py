@@ -28,9 +28,9 @@ def test_memory_defaults_are_opt_in_for_runtime_and_enabled_for_real_sessions(tm
     assert disabled["memory"]["enabled"] is False
     assert [spec["name"] for spec in tool_specs("someone")] == ["bash"]
     assert [spec["name"] for spec in tool_specs("someone", harness_tools=True)] == [
-        "bash", "job", "read_image"]
+        "bash", "job", "read_image", "edit"]
     assert [spec["name"] for spec in tool_specs("someone", harness_tools=True, memory_tools=True)] == [
-        "bash", "job", "read_image", "list_entries", "recall", "get_entry", "search_chat", "write_entry",
+        "bash", "job", "read_image", "edit", "list_entries", "recall", "get_entry", "search_chat", "write_entry",
         "edit_entry", "edit_core"]
     assert [spec["name"] for spec in memory.tool_specs()] == list(memory.TOOL_NAMES)
 
@@ -135,7 +135,7 @@ def test_global_scope_fallback_and_tools_are_absent_when_memory_is_disabled(tmp_
     plain = Agent(h2)
     plain.load_config()
     assert plain.memory_store() is None
-    assert [spec["name"] for spec in plain.tools] == ["bash", "job", "read_image"]
+    assert [spec["name"] for spec in plain.tools] == ["bash", "job", "read_image", "edit", "grep"]
 
 
 def make_scoped_agent(tmp_path, monkeypatch, scope="project:demo"):
