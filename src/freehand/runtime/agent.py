@@ -441,8 +441,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
     mime = image_mime(data)
     if not mime:
         return None
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-            "detail": "auto"}
+    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}
 
 
 REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
@@ -852,6 +851,7 @@ class Agent:
         self._media_records: list[dict[str, Any]] = []
         self._media_counter = 0
         self._media_start = 0
+        self._media_history_end = 0     # items loaded from the transcript at start are history, not this turn's
         self._pic_filter = _media.PicSummaryFilter()
         self.job_store = _jobs.JobStore(session_id=self.h.name)   # no I/O until a command outlives its wait
         self._memory_store_instance: Any = None
@@ -1628,6 +1628,7 @@ class Agent:
                 self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
+        self._media_history_end = len(self.items)
         return True
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
@@ -2208,8 +2209,14 @@ class Agent:
         return prepared
 
     def _prepare_current_user_item(self) -> None:
-        """Direct API users may append an image before calling run_turn, as submit does."""
+        """Direct API users may append an image before calling run_turn, as submit does.
+
+        Images that were already in the transcript when this session started are history: they are sent as-is and
+        never folded into a placeholder. Only an item appended after that point is this turn's new image.
+        """
         if self._media_records or not self.items:
+            return
+        if len(self.items) <= self._media_history_end:
             return
         item = self.items[-1]
         content = item.get("content") if isinstance(item, dict) else None
@@ -2840,8 +2847,7 @@ class Agent:
                     self.items.append(self.provider.user([
                         {"type": "input_text", "text": follow},
                         {"type": "input_image", "image_url": _media.data_url(
-                            str(attachment.get("mime_type") or "image/png"), attachment.get("data") or b""),
-                         "detail": "auto"},
+                            str(attachment.get("mime_type") or "image/png"), attachment.get("data") or b"")},
                     ]))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit

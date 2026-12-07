@@ -125,7 +125,7 @@ def image_part(data: bytes) -> Optional[dict[str, Any]]:
     mime = image_mime(data)
     if not mime:
         return None
-    return {"type": "input_image", "image_url": data_url(mime, data), "detail": "auto"}
+    return {"type": "input_image", "image_url": data_url(mime, data)}
 
 
 @dataclass(frozen=True)
@@ -144,7 +144,7 @@ class PreparedImage:
         return data_url(self.mime_type, self.data)
 
     def part(self) -> dict[str, Any]:
-        return {"type": "input_image", "image_url": self.data_url, "detail": "auto"}
+        return {"type": "input_image", "image_url": self.data_url}
 
     def attachment(self, number: int) -> dict[str, Any]:
         """Canonical image data passed to provider.tool_result, never serialized as-is."""

@@ -464,3 +464,61 @@ def test_memory_note_removal_does_not_move_direct_image_out_of_fold(tmp_path, mo
         assert fold["images"] == 1 and fold["folded"] == 1 and fold["summaries"] == 1
     finally:
         srv.close()
+
+
+def test_resumed_transcript_images_stay_while_new_direct_images_fold(tmp_path):
+    """Only this turn's images are prepared and folded; pictures already in the transcript are history."""
+    historical = png_bytes(40, 20)
+    fresh = png_bytes(20, 40)
+    reply = 'A new picture.<pic-summary n="1">A new picture.</pic-summary>'
+    srv = FakeResponses([[say(reply)]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        old_part = mod.image_part(historical)
+        assert old_part == {"type": "input_image", "image_url": media.data_url("image/png", historical)}
+        agent.items.append(agent.provider.user([
+            {"type": "input_text", "text": "Historical picture."}, old_part]))
+        agent.save_transcript()
+        agent.save_meta()
+
+        resumed = mod.Agent(h)
+        resumed.start()
+        prepare_calls = []
+        original_prepare = resumed.media_store.prepare
+
+        def counted(*args, **kwargs):
+            prepare_calls.append(1)
+            return original_prepare(*args, **kwargs)
+
+        resumed.media_store.prepare = counted
+        assert resumed.submit("New picture", [mod.image_part(fresh)])[0] == "replied"
+        assert len(prepare_calls) == 1                       # only the new picture, not the historical one
+        saved = transcript(h)
+        contents = [p for item in saved if item.get("role") == "user" for p in item.get("content") or []]
+        assert old_part in contents
+        assert sum("attached picture key=" in p.get("text", "") for p in contents) == 1
+        assert any("Picture 1" in p.get("text", "") for p in contents)
+    finally:
+        srv.close()
+
+
+def test_responses_image_parts_omit_default_detail(tmp_path):
+    """The Responses API defaults detail to auto; sending it explicitly must not change the exact shape."""
+    image = png_bytes(12, 10)
+    url = media.data_url("image/png", image)
+    assert media.image_part(image) == {"type": "input_image", "image_url": url}
+
+    prepared = media.MediaStore(tmp_path / "media").prepare(image)
+    assert prepared.part() == {"type": "input_image", "image_url": url}
+    result = providers.Responses().tool_result("call_1", "look", image=prepared.attachment(1))
+    assert result["output"][1] == {"type": "input_image", "image_url": url}
+
+    items = [{"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": "auto"}]}]
+    assert providers.Chat.normalize_images(items)[0]["content"][0] == {
+        "type": "image_url", "image_url": {"url": url}}
+    high = [{"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": "high"}]}]
+    assert providers.Chat.normalize_images(high)[0]["content"][0] == {
+        "type": "image_url", "image_url": {"url": url, "detail": "high"}}
