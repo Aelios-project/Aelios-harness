@@ -478,7 +478,8 @@ def test_resumed_transcript_images_stay_while_new_direct_images_fold(tmp_path):
         agent = mod.Agent(h)
         agent.start()
         old_part = mod.image_part(historical)
-        assert old_part == {"type": "input_image", "image_url": media.data_url("image/png", historical)}
+        assert old_part == {"type": "input_image", "image_url": media.data_url("image/png", historical),
+                            "detail": "auto"}
         agent.items.append(agent.provider.user([
             {"type": "input_text", "text": "Historical picture."}, old_part]))
         agent.save_transcript()
@@ -505,16 +506,16 @@ def test_resumed_transcript_images_stay_while_new_direct_images_fold(tmp_path):
         srv.close()
 
 
-def test_responses_image_parts_omit_default_detail(tmp_path):
-    """The Responses API defaults detail to auto; sending it explicitly must not change the exact shape."""
+def test_responses_image_parts_keep_detail_but_chat_omits_default(tmp_path):
+    """Responses input_image requires detail (auto); Chat Completions leaves the default out of image_url."""
     image = png_bytes(12, 10)
     url = media.data_url("image/png", image)
-    assert media.image_part(image) == {"type": "input_image", "image_url": url}
+    assert media.image_part(image) == {"type": "input_image", "image_url": url, "detail": "auto"}
 
     prepared = media.MediaStore(tmp_path / "media").prepare(image)
-    assert prepared.part() == {"type": "input_image", "image_url": url}
+    assert prepared.part() == {"type": "input_image", "image_url": url, "detail": "auto"}
     result = providers.Responses().tool_result("call_1", "look", image=prepared.attachment(1))
-    assert result["output"][1] == {"type": "input_image", "image_url": url}
+    assert result["output"][1] == {"type": "input_image", "image_url": url, "detail": "auto"}
 
     items = [{"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": "auto"}]}]
     assert providers.Chat.normalize_images(items)[0]["content"][0] == {

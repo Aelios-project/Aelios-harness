@@ -441,7 +441,8 @@ def image_part(data: bytes) -> dict[str, Any] | None:
     mime = image_mime(data)
     if not mime:
         return None
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}
+    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+            "detail": "auto"}
 
 
 REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
@@ -2847,7 +2848,8 @@ class Agent:
                     self.items.append(self.provider.user([
                         {"type": "input_text", "text": follow},
                         {"type": "input_image", "image_url": _media.data_url(
-                            str(attachment.get("mime_type") or "image/png"), attachment.get("data") or b"")},
+                            str(attachment.get("mime_type") or "image/png"), attachment.get("data") or b""),
+                         "detail": "auto"},
                     ]))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit

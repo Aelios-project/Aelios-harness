@@ -9,7 +9,7 @@ All notable changes to Freehand are recorded here. The format follows
 ### Fixed
 - Resumed sessions keep images that were already in the transcript instead of replacing them with a picture placeholder.
   Chat Completions requests also omit the default `detail: auto` on converted Responses images, matching the exact
-  shape strict gateways expect.
+  shape strict gateways expect; Responses requests keep `detail: auto`, which that API requires.
 - Undo and rewind no longer overwrite changes you made after the agent's turn. They take back only the lines the
   agent changed and keep yours, also when you edited a file between two of the turns being rewound (#197). Where you
   changed the same lines, nothing is restored until you choose **Revert anyway**, and **Put them back** (the next
