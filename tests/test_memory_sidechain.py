@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fakes import FakeResponses, say
+from fakes import FakeResponses, call, say
 from freehand import session
 from freehand.runtime import memory
 from freehand.runtime.agent import Agent
@@ -153,9 +153,15 @@ def test_automatic_every_n_completed_turns_uses_the_same_sidechain(tmp_path, mon
     try:
         agent = make_agent(tmp_path, server, memory={"auto_remember": True, "remember_every": 2,
                                                      "remember_idle_s": 0, "auto_archive": True})
+        timers = []
+        agent.memory_timer_factory = collect_timers(timers)
         assert agent.submit("first")[0] == "replied"
         assert len(server.requests) == 1
         assert agent.submit("second")[0] == "replied"
+        # The every-N pass is off the completed turn's critical path: it runs from the background timer.
+        assert len(server.requests) == 2
+        assert agent._memory_every_pending and len(timers) == 1 and timers[0].delay == 1.0
+        timers[0].callback()
         assert len(server.requests) == 4
         entries = agent.memory_store().list_entries(scope="*")["entries"]
         assert [entry["name"] for entry in entries] == ["每两轮"]
@@ -350,3 +356,39 @@ def test_runtime_memory_modules_parse_as_python39():
         ast.parse((runtime / name).read_text(encoding="utf-8"), feature_version=(3, 9))
     source = (runtime / "memory.py").read_text(encoding="utf-8")
     assert "import mcp" not in source and "subprocess" not in source and "openai" not in source
+
+
+def test_remember_sidechain_cannot_read_or_write_another_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    store = memory.MemoryStore(tmp_path / "vault")
+    other = store.create_entry({"name": "other secret", "content": "do not touch",
+                                "scope": "project:other", "keywords": ["needle"]}, actor="user")
+    store.close()
+    server = FakeResponses([
+        [call("list_entries", 1),
+         call("get_entry", 2, id=other["id"]),
+         {"type": "function_call", "id": "fc_write_entry_3", "call_id": "call_write_entry_3",
+          "name": "write_entry",
+          "arguments": json.dumps({"name": "stolen", "content": "x", "scope": "project:other"})},
+         call("edit_entry", 4, id=other["id"], content="hacked")],
+        [say("SKIP")],
+    ])
+    try:
+        agent = make_agent(tmp_path, server)
+        agent.items = [agent.provider.user([{"type": "input_text", "text": "remember project facts"}])]
+        agent.save_transcript()
+        result = agent.remember(manual=True)
+        assert result.ok and result.text == "SKIP"
+        assert agent._memory_last_writes == 0
+        outputs = [item["output"] for item in result.tool_results]
+        assert "other secret" not in outputs[0]
+        assert "Entry not found" in outputs[1]
+        assert "outside this session" in outputs[2]
+        assert "Entry not found" in outputs[3]
+        instruction = server.requests[0]["input"][-1]["content"][0]["text"]
+        assert "other secret" not in instruction
+        store = agent.memory_store()
+        assert store.get_entry(other["id"])["content"] == "do not touch"
+        assert store.list_entries(scope="*")["total"] == 1
+    finally:
+        server.close()

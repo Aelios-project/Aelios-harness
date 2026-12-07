@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from fakes import FakeResponses, make_session, say
 from freehand import session
 from freehand.runtime import memory
@@ -134,3 +136,105 @@ def test_global_scope_fallback_and_tools_are_absent_when_memory_is_disabled(tmp_
     plain.load_config()
     assert plain.memory_store() is None
     assert [spec["name"] for spec in plain.tools] == ["bash", "job", "read_image"]
+
+
+def make_scoped_agent(tmp_path, monkeypatch, scope="project:demo"):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    srv = FakeResponses([[say("ok")]])
+    d = session.create(tmp_path / "work", interactive=True, overrides={
+        "api_base": srv.url, "api_key_env": None, "project_scope": scope,
+        "memory": {"vault": str(tmp_path / "vault"), "auto_remember": False},
+    })
+    agent = Agent(d)
+    agent.log_to_stderr = False
+    agent.start()
+    agent.credentials = lambda force_refresh=False: (None, "none")
+    return srv, agent
+
+
+def test_model_tools_are_confined_to_the_session_scope(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    store.create_entry({"name": "global", "content": "global rule", "scope": "global"}, actor="user")
+    mine = store.create_entry({"name": "mine", "content": "my project rule", "scope": "project:demo"},
+                              actor="user")
+    other = store.create_entry({"name": "other", "content": "other secret", "keywords": ["needle"],
+                                "scope": "project:other"}, actor="user")
+    store.close()
+    srv, agent = make_scoped_agent(tmp_path, monkeypatch)
+    try:
+        listed = json.loads(agent.tool_memory("list_entries", {}))
+        names = {entry["name"] for entry in listed["data"]["entries"]}
+        assert names == {"global", "mine"}
+        with pytest.raises(ValueError, match="outside this session"):
+            agent.tool_memory("list_entries", {"scope": "project:other"})
+        with pytest.raises(ValueError, match="Entry not found"):
+            agent.tool_memory("get_entry", {"id": other["id"]})
+        with pytest.raises(ValueError, match="Entry not found"):
+            agent.tool_memory("edit_entry", {"id": other["id"], "content": "hacked"})
+        with pytest.raises(ValueError, match="outside this session"):
+            agent.tool_memory("write_entry", {"name": "bad", "content": "x", "scope": "project:other"})
+        with pytest.raises(ValueError, match="outside this session"):
+            agent.tool_memory("edit_entry", {"id": mine["id"], "scope": "project:other"})
+        made = json.loads(agent.tool_memory("write_entry", {"name": "new", "content": "x"}))
+        assert made["data"]["entry"]["scope"] == "project:demo"
+        recalled = json.loads(agent.tool_memory("recall", {"query": "needle"}))
+        assert recalled["data"]["entries"] == []
+        store = memory.MemoryStore(vault)
+        assert store.get_entry(other["id"])["content"] == "other secret"
+        store.close()
+    finally:
+        srv.close()
+
+
+def test_global_session_memory_tools_stay_global(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    store.create_entry({"name": "other", "content": "project secret", "scope": "project:other"},
+                       actor="user")
+    store.close()
+    srv, agent = make_scoped_agent(tmp_path, monkeypatch, scope="global")
+    try:
+        assert json.loads(agent.tool_memory("list_entries", {}))["data"]["entries"] == []
+        with pytest.raises(ValueError, match="outside this session"):
+            agent.tool_memory("list_entries", {"scope": "project:other"})
+        made = json.loads(agent.tool_memory("write_entry", {"name": "global fact", "content": "x"}))
+        assert made["data"]["entry"]["scope"] == "global"
+    finally:
+        srv.close()
+
+
+def test_submit_injects_scope_filtered_memory_and_archives_only_the_visible_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    store.edit_core(content="visible-core-marker", actor="user")
+    store.create_entry({"name": "project marker", "content": "project-entry-marker",
+                        "keywords": ["部署"], "scope": "project:demo"}, actor="user")
+    store.create_entry({"name": "other marker", "content": "other-entry-marker",
+                        "constantActive": True, "scope": "project:other"}, actor="user")
+    store.close()
+    srv = FakeResponses([[say("visible-answer")]])
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": srv.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(vault), "auto_archive": True, "auto_remember": False},
+        })
+        agent = Agent(d)
+        agent.log_to_stderr = False
+        agent.start()
+        agent.credentials = lambda force_refresh=False: (None, "none")
+        assert agent.submit("继续部署")[0] == "replied"
+        payload = json.dumps(srv.requests[0]["input"], ensure_ascii=False)
+        assert "visible-core-marker" in payload and "project-entry-marker" in payload
+        assert "other-entry-marker" not in payload
+        store = memory.MemoryStore(vault)
+        rows = store.conn.execute("SELECT role, content FROM chat_messages ORDER BY position, id").fetchall()
+        contents = [row["content"] for row in rows]
+        assert any("继续部署" in content for content in contents)
+        assert "visible-answer" in contents
+        assert all("aelios-memory" not in content and "visible-core-marker" not in content
+                   for content in contents)
+        store.close()
+    finally:
+        srv.close()

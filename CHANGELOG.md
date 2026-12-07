@@ -24,6 +24,15 @@ All notable changes to Freehand are recorded here. The format follows
   /handoff -> /remember offline.
 
 ### Fixed
+- Failed, cancelled and interrupted turns now fold prepared images to their stable placeholders before the next
+  request, and `/handoff` refuses to fold a memory note without a real exchange.
+- Model memory tools and the `/remember` sidechain are confined to the session's `global` plus current project scope;
+  cross-project reads and writes are rejected at the tool boundary.
+- Headless runs now receive project instructions/knowledge and the same automatic memory injection, dehydrated
+  archive and every-N remember lifecycle as interactive sessions.
+- The every-N-turns remember pass now runs from the background idle timer instead of blocking the completed turn.
+- Background job ownership now requires matching concrete process start identities; missing or bare PID fallbacks are
+  treated as unknown rather than proof that a recycled process is the original job.
 - Idle memory timers are cancelled when a session's controller or server closes, and late callbacks safely do nothing
   if their session directory has already been removed.
 - The local web server accepts the page's simultaneous script and style requests reliably, avoiding partially loaded

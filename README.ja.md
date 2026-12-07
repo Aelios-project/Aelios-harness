@@ -10,7 +10,7 @@
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
   <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
   <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
+  <a href="LICENSE-AGPL.md"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a></p>
@@ -232,4 +232,6 @@ OpenAI、Anthropic、Google のいずれとも提携しておらず、これら�
 
 ## ライセンス
 
-MIT ライセンスです。[LICENSE](LICENSE) を参照してください。
+Aelios Harness は Freehand の派生作品です。Aelios Harness の変更部分は
+[AGPL-3.0-only](LICENSE-AGPL.md) でライセンスされます。元の Freehand ソースコードは
+[MIT ライセンス](LICENSE) のままで、著作権表示と許諾表示はそのファイルに保持されています。

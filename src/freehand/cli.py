@@ -458,8 +458,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             if as_json:                              # a script reading the events still gets its result line
                 print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
             return 2
-        (d / "task.md").write_text(session.context_block(cwd, project=trusted)
-                                   + task.strip() + "\n", encoding="utf-8")
+        (d / "task.md").write_text(session.context_block(
+            cwd, project=trusted, project_id=agent.cfg.get("project_id")) + task.strip() + "\n", encoding="utf-8")
         rc, summary = ui.run_headless(d, console=console, json_out=json_out)
     if summary:
         # the answer is what stdout is for: `x=$(freehand -p ...)` must not take an error for one

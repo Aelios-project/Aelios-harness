@@ -482,6 +482,36 @@ def _scope_filter(scope: Any, scope_only: bool = False) -> tuple[str, list[Any]]
     return "scope IN ('global', ?)", [normalized]
 
 
+def scope_policy(active_scope: Any) -> tuple[str, frozenset[str]]:
+    """The scope a session is in and the scopes its model tools may touch.
+
+    A project session may read and write its own scope plus global memory; a global session is limited to global
+    memory.  This is enforced at the tool boundary, never left to the model's choice of a scope argument.
+    """
+    active = read_scope(active_scope)
+    return active, frozenset(("global", active))
+
+
+def scope_allowed(active_scope: Any, scope: Any) -> bool:
+    if active_scope is None:
+        return True
+    return read_scope(scope) in scope_policy(active_scope)[1]
+
+
+def tool_scope(scope: Any, active_scope: Any) -> str | None:
+    """Resolve a model-provided scope against the session, or raise instead of crossing projects."""
+    if active_scope is None:                       # direct callers keep Lite's unrestricted semantics
+        return scope.strip() if isinstance(scope, str) and scope.strip() else None
+    active, allowed = scope_policy(active_scope)
+    if not isinstance(scope, str) or not scope.strip() or scope.strip() == "*":
+        return active
+    selected = read_scope(scope)
+    if selected not in allowed:
+        raise ValueError(
+            f"scope {selected!r} is outside this session's memory scope; use global or {active}")
+    return selected
+
+
 def _terms(query: str) -> list[str]:
     return list(dict.fromkeys(query.strip().split()))[:12]
 
@@ -1575,14 +1605,15 @@ def _entry_reference(entry: dict[str, Any], store: MemoryStore | None = None) ->
 
 def tool_specs() -> list[dict[str, Any]]:
     scope = {"type": "string", "description": (
-        "Use global for global entries, or project:my-repo for global plus that project. "
-        "Omit or use * for all scopes.")}
+        "Defaults to this session's memory scope: global plus the current project, or global alone for a global "
+        "session. An explicit scope must be global or the current project; other projects are unavailable.")}
     entry_properties = {
         "name": {"type": "string", "description": "Entry name."},
         "content": {"type": "string", "description": "Text injected when the entry is active."},
         "keywords": {"type": "array", "items": {"type": "string"},
                      "description": "Trigger words. Literal substring unless useRegex=true."},
-        "scope": {"type": "string", "description": "Entry scope. Defaults to global."},
+        "scope": {"type": "string", "description": (
+            "Entry scope. Defaults to the current session's scope; it must be global or the current project.")},
         "refs": {"type": "array", "items": {"type": "string"},
                  "description": "Evidence references such as file:src/app.ts:42 or chat:msg_...."},
         "constantActive": {"type": "boolean", "description": "Include in context when the budget allows."},
@@ -1642,11 +1673,17 @@ def tool_specs() -> list[dict[str, Any]]:
     ]
 
 
-def call_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Execute a native memory tool with Lite's argument semantics."""
+def call_tool(store: MemoryStore, name: str, args: dict[str, Any],
+              active_scope: str | None = None) -> dict[str, Any]:
+    """Execute a native memory tool with Lite's argument semantics.
+
+    When *active_scope* is given (the model tool surface and the remember sidechain), reads default to that scope and
+    every explicit scope or entry must belong to it or global.  Direct callers may omit it for Lite's unrestricted
+    behavior.
+    """
     data = dict(args or {})
     if name == "list_entries":
-        scope = data.get("scope") if isinstance(data.get("scope"), str) else None
+        scope = tool_scope(data.get("scope"), active_scope)
         page = store.list_entries(
             limit=data.get("limit", 100), offset=data.get("offset", 0),
             query=data.get("query") if isinstance(data.get("query"), str) else None,
@@ -1665,17 +1702,19 @@ def call_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[str, 
             raise ValueError("query is required")
         return {"data": store.recall(query, limit=_clamp_int(data.get("limit"), 10, 1, 50),
                                      compact=data.get("compact") is True,
-                                     scope=data.get("scope") if isinstance(data.get("scope"), str) else None)}
+                                     scope=tool_scope(data.get("scope"), active_scope))}
     if name == "get_entry":
         entry_id = data.get("id")
         if not isinstance(entry_id, str) or not entry_id.strip():
             raise ValueError("id is required")
         entry = store.get_entry(entry_id.strip())
-        if not entry:
+        if not entry or not scope_allowed(active_scope, entry["scope"]):
             raise ValueError("Entry not found")
         return {"data": {"entry": store.entry_payload(entry)}}
     if name == "write_entry":
         nested = data.get("entry") if isinstance(data.get("entry"), dict) else data
+        if active_scope is not None:
+            nested = {**nested, "scope": tool_scope(nested.get("scope"), active_scope)}
         entry = store.create_entry(nested, actor="ai")
         return {"data": {"entry": store.entry_payload(entry),
                           "history_id": getattr(entry, "history_id", None)}}
@@ -1683,7 +1722,12 @@ def call_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[str, 
         entry_id = data.get("id")
         if not isinstance(entry_id, str) or not entry_id:
             raise ValueError("id is required")
+        current = store.get_entry(entry_id)
+        if not current or not scope_allowed(active_scope, current["scope"]):
+            raise ValueError("Entry not found")
         nested = data.get("entry") if isinstance(data.get("entry"), dict) else data
+        if active_scope is not None and "scope" in nested:
+            nested = {**nested, "scope": tool_scope(nested.get("scope"), active_scope)}
         entry = store.update_entry(entry_id, nested, actor="ai",
                                    reason=data.get("reason") if isinstance(data.get("reason"), str) else None)
         return {"data": {"entry": store.entry_payload(entry),

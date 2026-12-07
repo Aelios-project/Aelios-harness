@@ -398,3 +398,25 @@ def test_runtime_handoff_modules_parse_as_python39():
     runtime = Path(__file__).parents[1] / "src" / "freehand" / "runtime"
     for name in ("sidechain.py", "handoff.py", "agent.py", "compaction.py"):
         ast.parse((runtime / name).read_text(), feature_version=(3, 9))
+
+
+def test_memory_note_alone_is_not_foldable_handoff_history(tmp_path):
+    server = FakeResponses([[say(LETTER)]])
+    try:
+        agent, mod = make_agent(tmp_path, server.url)
+        note = agent.provider.note("<aelios-memory>\n<core>core</core>\n</aelios-memory>")
+        agent.items = [note, user("only question"), assistant("only answer")]
+        agent.save_transcript()
+        assert mod._handoff.prepare(agent.items, 16384) is None
+        assert agent.handoff(manual=True) is False
+        assert server.requests == []
+        assert agent.items[1:] == [user("only question"), assistant("only answer")]
+
+        # With two real exchanges the note may be folded, but only together with a real exchange.
+        agent.items = [note, *exchange("old question", "old answer"),
+                       *exchange("latest question", "latest answer")]
+        prepared = mod._handoff.prepare(agent.items, 1)
+        assert prepared is not None
+        assert any("old question" in json.dumps(item) for item in prepared["history"])
+    finally:
+        server.close()

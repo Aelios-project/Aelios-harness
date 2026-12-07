@@ -356,3 +356,59 @@ def test_api_rejection_strips_residual_nested_tool_images(tmp_path):
                                      "data": base64.b64encode(image).decode()}}]}]}]
     assert providers.Anthropic().strip_images(anthropic) == 1
     assert '"type": "image"' not in json.dumps(anthropic)
+
+
+def test_failed_turn_folds_direct_image_before_the_next_request(tmp_path):
+    srv = FakeResponses([[say("recovered")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        original_call_model = agent.call_model
+
+        def fail():
+            raise mod.ModelError(400, "boom")
+
+        agent.call_model = fail
+        status, _ = agent.submit("Look", [mod.image_part(png_bytes(32, 32))])
+        assert status == "error"
+        saved = transcript(h)
+        assert "input_image" not in json.dumps(saved)
+        assert "base64" not in json.dumps(saved)
+        assert "attached picture key=" in json.dumps(saved)
+
+        agent.call_model = original_call_model
+        assert agent.submit("next")[0] == "replied"
+        assert "input_image" not in json.dumps(transcript(h))
+        assert "base64" not in json.dumps(srv.requests[0]["input"])
+    finally:
+        srv.close()
+
+
+def test_cancelled_turn_folds_direct_image_and_interrupted_is_idempotent(tmp_path):
+    srv = FakeResponses([[say("next")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        original_call_model = agent.call_model
+
+        def cancel():
+            raise mod.Cancelled()
+
+        agent.call_model = cancel
+        with pytest.raises(mod.Cancelled):
+            agent.submit("Look", [mod.image_part(png_bytes(24, 24))])
+        agent.interrupted()
+        saved = transcript(h)
+        assert "input_image" not in json.dumps(saved)
+        assert "base64" not in json.dumps(saved)
+        assert "attached picture key=" in json.dumps(saved)
+
+        agent.call_model = original_call_model
+        assert agent.submit("next")[0] == "replied"
+        assert "base64" not in json.dumps(srv.requests[0]["input"])
+    finally:
+        srv.close()

@@ -861,6 +861,9 @@ class Agent:
         self._memory_idle_timer: Any = None
         self._memory_idle_generation = 0
         self._memory_auto_running = False
+        self._memory_auto_guard = threading.Lock()
+        self._memory_every_pending = False
+        self._memory_every_reason = ""
         self.closed = False
         self._memory_last_writes = 0
         self.memory_timer_factory: Callable[[float, Callable[[], None]], Any] | None = None
@@ -1051,7 +1054,7 @@ class Agent:
             return _sidechain.Result(status="error", error="the memory vault is unavailable")
         if manual:
             try:
-                with self._session_lock():
+                with self._session_lock(wait_for_background=True):
                     return self._remember_sidechain(store, reason=reason)
             except Cancelled:
                 raise
@@ -1085,9 +1088,7 @@ class Agent:
             nonlocal writes
             if name not in _memory.REMEMBER_TOOL_NAMES:
                 return f"{name}: not available in the memory sidechain"
-            if name == "write_entry" and not args.get("scope") and scope != "global":
-                args = {**args, "scope": scope}
-            payload = _memory.call_tool(store, name, args)
+            payload = _memory.call_tool(store, name, args, active_scope=scope)
             if name in ("write_entry", "edit_entry", "edit_core"):
                 writes += 1
             return json.dumps(payload, ensure_ascii=False)
@@ -1154,6 +1155,9 @@ class Agent:
         if not self._memory_enabled() or not self._memory_has_activity or opts.get("auto_remember") is not True:
             return None
         seconds = float(opts.get("remember_idle_s") or 0) if delay is None else float(delay)
+        if delay is None and self._memory_every_pending:
+            # The every-N pass is due: give input a moment to become available, then run it in the background.
+            seconds = 1.0
         if seconds <= 0:
             return None
         factory = timer_factory or self.memory_timer_factory or threading.Timer
@@ -1169,6 +1173,18 @@ class Agent:
 
     _schedule_idle_remember = schedule_auto_remember
 
+    def _begin_auto_memory(self) -> bool:
+        """Claim the one background memory slot, so idle and every-N triggers cannot run sidechains concurrently."""
+        with self._memory_auto_guard:
+            if self._memory_auto_running:
+                return False
+            self._memory_auto_running = True
+            return True
+
+    def _end_auto_memory(self) -> None:
+        with self._memory_auto_guard:
+            self._memory_auto_running = False
+
     def _idle_remember(self, generation: int | None = None) -> None:
         if generation is not None and generation != self._memory_idle_generation:
             return
@@ -1177,14 +1193,18 @@ class Agent:
         if self.closed or not self.h.is_dir() or not self._memory_enabled() \
                 or opts.get("auto_remember") is not True:
             return
-        if self._memory_turn_active or self._sidechain_active or self._memory_auto_running:
+        if self._memory_turn_active or self._sidechain_active:
             return
-        self._memory_auto_running = True
+        if not self._begin_auto_memory():
+            return
+        reason = self._memory_every_reason if self._memory_every_pending else "idle"
         try:
             with self._session_lock():
                 if self.closed or not self.h.is_dir() or self._memory_turn_active or self._sidechain_active:
                     return
-                self.remember(manual=False, reason="idle")
+                self._memory_every_pending = False
+                self._memory_every_reason = ""
+                self.remember(manual=False, reason=reason)
         except SessionBusy:
             pass
         except Cancelled:
@@ -1198,9 +1218,9 @@ class Agent:
             except OSError:
                 pass
         finally:
-            self._memory_auto_running = False
+            self._end_auto_memory()
 
-    def _after_memory_turn(self, status: str) -> None:
+    def _after_memory_turn(self, status: str, *, background: bool = True) -> None:
         if status not in ("replied", "done"):
             return
         self._memory_turn_archived = True
@@ -1212,14 +1232,20 @@ class Agent:
             self._memory_turns_since += 1
             if self._memory_turns_since >= every:
                 self._memory_turns_since = 0
-                try:
-                    self.remember(manual=False, reason=f"every {every} turns")
-                except Cancelled:
-                    self.reset_cancel()
-                    self.journal("memory_remember", reason="automatic", status="cancelled")
-                except Exception as exc:  # noqa: BLE001 - the completed reply must not be rolled back
-                    self.log(f"automatic memory skipped: {exc}")
-                    self.journal("memory_remember_failed", reason="automatic", error=str(exc)[:1000])
+                reason = f"every {every} turns"
+                if background:
+                    # Off the completed turn's critical path: the idle timer will run it once input is available.
+                    self._memory_every_pending = True
+                    self._memory_every_reason = reason
+                else:
+                    try:
+                        self.remember(manual=False, reason=reason)
+                    except Cancelled:
+                        self.reset_cancel()
+                        self.journal("memory_remember", reason="automatic", status="cancelled")
+                    except Exception as exc:  # noqa: BLE001 - the completed reply must not be rolled back
+                        self.log(f"automatic memory skipped: {exc}")
+                        self.journal("memory_remember_failed", reason="automatic", error=str(exc)[:1000])
 
     # Compatibility/readability aliases for callers and tests.
     _inject_memory = _refresh_memory_context
@@ -1970,7 +1996,7 @@ class Agent:
 
     def handoff(self, manual: bool = True) -> bool:
         """Write a same-model handoff letter, as an explicit command or an automatic safety net."""
-        with self._session_lock():
+        with self._session_lock(wait_for_background=True):
             self.reset_cancel()
             self.sync()
             self.load_transcript_if_edited(when="between turns")
@@ -2373,20 +2399,32 @@ class Agent:
         if store is None:
             raise RuntimeError("memory is not enabled or its vault is unavailable")
         store.sync()
-        return json.dumps(_memory.call_tool(store, name, args), ensure_ascii=False)
+        return json.dumps(_memory.call_tool(store, name, args, active_scope=self._memory_scope()),
+                          ensure_ascii=False)
 
     @contextlib.contextmanager
-    def _session_lock(self) -> Iterator[None]:
-        """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
+    def _session_lock(self, wait_for_background: bool = False) -> Iterator[None]:
+        """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session.
+
+        ``wait_for_background`` is for turns and explicit commands in this process: a silent memory sidechain may
+        briefly own the lock, and user input should wait for it rather than be mistaken for another window.
+        """
         if fcntl is None:
             yield
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with open(self.state_dir / "session.lock", "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
+            deadline = time.monotonic() + 300
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if wait_for_background and self._memory_auto_running and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        continue
+                    raise SessionBusy(
+                        f"session {self.h.name} is already running in another Freehand process") from None
             try:
                 yield
             finally:
@@ -2424,18 +2462,35 @@ class Agent:
 
     def run(self) -> int:
         """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
-        with self._session_lock():
+        with self._session_lock(wait_for_background=True):
             resumed = self.start()
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
+                self._begin_memory_turn(task)
                 self.items = [self.provider.user([{"type": "input_text", "text": task}])]
                 self.save_transcript()
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
             else:
+                self._begin_memory_turn("")
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            self._memory_turn_active = True
+            try:
+                status, summary = self.run_turn(interactive=False)
+            except BaseException:
+                self._memory_turn_active = False
+                try:
+                    self._fold_current_turn("")
+                    self.save_transcript()
+                except Exception:  # noqa: BLE001 - never mask the run's original failure
+                    pass
+                raise
+            self._memory_turn_active = False
+            if status not in ("replied", "done") and self._media_active:
+                self._fold_current_turn("")
+                self.save_transcript()
+            self._after_memory_turn(status, background=False)
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -2450,13 +2505,17 @@ class Agent:
                clear_cancel: bool = True) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text)."""
-        with self._session_lock():
+        with self._session_lock(wait_for_background=True):
             if clear_cancel:
                 self.reset_cancel()
             self._check_cancel()
             self.sync()
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
             self.flush_notes()
+            if self._media_active and self._media_records:
+                # The previous turn ended without reaching its success fold; clean it before resetting tracking.
+                self._fold_current_turn("")
+                self.save_transcript()
             self._begin_media_turn(len(self.items))
             images = self._prepare_user_images(list(images or []))
             self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
@@ -2470,9 +2529,17 @@ class Agent:
                 status, summary = self.run_turn(interactive=True)
             except BaseException:
                 self._memory_turn_active = False
+                try:
+                    self._fold_current_turn("")
+                    self.save_transcript()
+                except Exception:  # noqa: BLE001 - never mask the turn's original failure
+                    pass
                 self.schedule_auto_remember()
                 raise
             self._memory_turn_active = False
+            if status not in ("replied", "done") and self._media_active:
+                self._fold_current_turn("")
+                self.save_transcript()
             self._after_memory_turn(status)
             self.schedule_auto_remember()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
@@ -2484,6 +2551,7 @@ class Agent:
 
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid."""
+        self._fold_current_turn("")
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")
@@ -2504,12 +2572,20 @@ class Agent:
         if not self._media_active:
             self._begin_media_turn(len(self.items))
             self._prepare_current_user_item()
+
+        def terminal(status: str, summary: str) -> tuple[str, str]:
+            """Fold this turn's images even when it ends without a successful final reply."""
+            if status not in ("replied", "done"):
+                if self._fold_current_turn(""):
+                    self.save_transcript()
+            return status, summary
+
         while True:
             m = self.meta
             if m["turn"] >= int(self.cfg.get("max_turns") or 10**9):
-                return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
+                return terminal("stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached")
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+                return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
@@ -2518,7 +2594,7 @@ class Agent:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
-                if interactive:
+                if self._memory_enabled():
                     self._capture_memory_message("user", text)
             m["turn"] += 1
             handoff_enabled = _handoff.settings(self.cfg)["enabled"]
@@ -2530,14 +2606,14 @@ class Agent:
                     self.compact_context()
             handoff_first = False
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+                return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
             if progress is not None:
                 note = progress.note()
                 if note:
                     self.append_note(note)
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
-            if interactive:
+            if self._memory_enabled():
                 self._refresh_memory_context()
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
@@ -2546,7 +2622,7 @@ class Agent:
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
-                    return "error", self.failure_text(exc)
+                    return terminal("error", self.failure_text(exc))
                 if _compaction.overflow(exc) and (handoff_enabled or _compaction.settings(self.cfg)["enabled"]):
                     if handoff_enabled:
                         recovered = not overflow_compacted and self._handoff(manual=False, reason="overflow")
@@ -2556,8 +2632,8 @@ class Agent:
                         overflow_compacted = True
                         continue
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
+                    return terminal("context_full", (f"the context no longer fits the model's window{window} tokens "
+                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)"))
                 if exc.status == 400 and (self.state_dir / "transcript.last_good.json").exists() and self.edited_pending:
                     good = json.loads((self.state_dir / "transcript.last_good.json").read_text(encoding="utf-8"))["items"]
                     self.items = good
@@ -2593,17 +2669,18 @@ class Agent:
                     self.save_meta()
                     continue
                 if exc.code == USAGE_LIMIT_CODE:
-                    return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
+                    return terminal("stopped_usage_limit", (
+                        "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). "
+                        f"Manage usage: {_auth.USAGE_URL}"))
                 if exc.code == "context_length_exceeded" or re.search(
                         r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds",
                         exc.body, re.I):
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                return "error", self.failure_text(exc)
+                    return terminal("context_full", (f"the context no longer fits the model's window{window} tokens "
+                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)"))
+                return terminal("error", self.failure_text(exc))
             except _auth.NeedLogin as exc:
-                return "error", f"{exc}"
+                return terminal("error", f"{exc}")
             self.edited_pending = False      # the API accepted what we sent
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
@@ -2615,7 +2692,7 @@ class Agent:
             if refused:
                 self.save_transcript()
                 self.save_meta()
-                return "stopped_refusal", refused
+                return terminal("stopped_refusal", refused)
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
@@ -2625,8 +2702,9 @@ class Agent:
                 self.save_transcript()
                 self.save_meta()
                 if empty_replies >= 3:
-                    return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
-                                     "no final answer was received")
+                    return terminal("error", (
+                        "the model returned no assistant text or tool calls in 3 consecutive responses; "
+                        "no final answer was received"))
                 self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
                          f"({empty_replies}/2)")
                 self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
@@ -2642,7 +2720,7 @@ class Agent:
             display_reply = _media.without_pic_summaries(reply)
             if reply:
                 self.journal("assistant", text=display_reply)
-                if interactive:
+                if self._memory_enabled():
                     self._capture_memory_message("assistant", display_reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
@@ -2702,7 +2780,7 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
-                return ("replied" if interactive else "done"), display_reply
+                return terminal("replied" if interactive else "done", display_reply)
 
 
 def main() -> int:

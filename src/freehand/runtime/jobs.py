@@ -49,16 +49,17 @@ def _now() -> float:
 
 
 def identity_matches(stored: str | None, current: str | None) -> bool:
-    """Whether *current* is consistent with the stored start identity.
+    """Whether *current* proves that the stored process start is still the same live process.
 
-    A bare pid identity means the platform could not expose a start time, so it can only prove liveness. A concrete
-    start identity on either side must agree, preventing a recycled pid from adopting a dead job.
+    A bare ``pid:`` fallback or a missing identity only proves that some process has that pid, not that it is the
+    job's original process, so it is treated as unknown and never as ownership.  Two concrete start identities must
+    agree exactly; a recycled pid with a different start time is not adopted.
     """
-    if current is None:
+    if not stored or not current:
         return False
-    if not stored or stored == current:
-        return True
-    return stored.startswith("pid:") or current.startswith("pid:")
+    if stored.startswith("pid:") or current.startswith("pid:"):
+        return False
+    return stored == current
 
 
 def process_identity(pid: int) -> str | None:

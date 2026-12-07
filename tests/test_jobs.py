@@ -161,3 +161,14 @@ def test_job_tool_is_dispatched_by_the_agent_loop(tmp_path):
         srv.close()
     outputs = [item["output"] for item in transcript(h) if item.get("type") == "function_call_output"]
     assert outputs == ["job: no background jobs for this session"]
+
+
+def test_process_identity_requires_concrete_matching_start_identities():
+    assert jobs.identity_matches("ps:Mon Jan  1 00:00:00 2026", "ps:Mon Jan  1 00:00:00 2026")
+    assert not jobs.identity_matches("ps:old", "ps:new")
+    assert not jobs.identity_matches(None, "proc:1")
+    assert not jobs.identity_matches("", "proc:1")
+    assert not jobs.identity_matches("pid:123", "proc:2")
+    assert not jobs.identity_matches("ps:old", "pid:123")
+    assert not jobs.identity_matches("pid:123", "pid:123")
+    assert not jobs.identity_matches("ps:old", None)

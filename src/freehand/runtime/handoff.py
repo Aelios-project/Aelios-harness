@@ -176,6 +176,10 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
     history, kept = items[:selected], items[selected:]
     if not history:
         return None
+    # A memory/handoff prefix must not be mistaken for foldable conversation: at least one complete real exchange
+    # has to be inside the history, or a manual handoff would replace only the note and report success.
+    if not any(end <= selected for _start, end in complete):
+        return None
     previous = ""
     for item in history:
         text = compaction.text(item.get("content"))
