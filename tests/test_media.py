@@ -13,6 +13,7 @@ import pytest
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from freehand.runtime import media
+from freehand.runtime import memory
 from freehand.runtime import providers
 
 
@@ -410,5 +411,56 @@ def test_cancelled_turn_folds_direct_image_and_interrupted_is_idempotent(tmp_pat
         agent.call_model = original_call_model
         assert agent.submit("next")[0] == "replied"
         assert "base64" not in json.dumps(srv.requests[0]["input"])
+    finally:
+        srv.close()
+
+
+def test_memory_note_removal_does_not_move_direct_image_out_of_fold(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    store.create_entry({
+        "name": "scan-depth marker",
+        "content": "scan-depth-marker",
+        "keywords": ["zephyrscan"],
+        "scope": "project:demo",
+        "scanDepth": 1,
+    }, actor="user")
+    store.close()
+    reply = 'A red square.<pic-summary n="1">A red square.</pic-summary>'
+    srv = FakeResponses([[say("First reply.")], [say(reply)]])
+    try:
+        h = make_session(tmp_path, srv.url, project_scope="project:demo", memory={
+            "enabled": True, "vault": str(vault), "auto_archive": False,
+            "auto_remember": False, "remember_idle_s": 0,
+        })
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.log_to_stderr = False
+        agent.start()
+        image = png_bytes(64, 32)
+
+        assert agent.submit("please use zephyrscan")[0] == "replied"
+        first_request = json.dumps(srv.requests[0]["input"])
+        assert memory.MEMORY_MARKER in first_request and "scan-depth-marker" in first_request
+
+        assert agent.submit("an unrelated request", [mod.image_part(image)])[0] == "replied"
+        second_request = json.dumps(srv.requests[1]["input"])
+        assert "scan-depth-marker" not in second_request
+        assert "input_image" in second_request
+
+        saved = transcript(h)
+        serialized = json.dumps(saved)
+        assert "input_image" not in serialized
+        assert "base64" not in serialized
+        assert "attached picture key=" in serialized
+        user = next(item for item in saved if item.get("role") == "user" and any(
+            part.get("type") == "input_text" and "attached picture key=" in part.get("text", "")
+            for part in item.get("content") or []))
+        assert "Picture 1" in json.dumps(user)
+
+        journal = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
+        fold = next(event for event in reversed(journal) if event.get("kind") == "image_fold")
+        assert fold["images"] == 1 and fold["folded"] == 1 and fold["summaries"] == 1
     finally:
         srv.close()

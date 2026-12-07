@@ -438,3 +438,122 @@ def test_background_memory_lock_does_not_reject_controller_input(tmp_path, monke
         if ctrl is not None:
             ctrl.close()
         server.close()
+
+
+def test_controller_remember_waits_for_real_background_sidechain(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    entered = threading.Event()
+    release = threading.Event()
+
+    def background_reply(_body):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test timed out waiting to release the background sidechain")
+        return [say("SKIP")]
+
+    server = FakeResponses([background_reply, [say("manual remember finished")]])
+    ctrl = None
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": server.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(tmp_path / "vault"), "auto_archive": False,
+                       "auto_remember": True, "remember_idle_s": 0}})
+        ctrl = control.Controller(d, tmp_path / "work")
+        ctrl.agent.log_to_stderr = False
+        ctrl.agent.credentials = lambda force_refresh=False: (None, "none")
+        ctrl.agent._memory_has_activity = True
+
+        background = threading.Thread(target=ctrl.agent._idle_remember, name="test-idle-memory", daemon=True)
+        background.start()
+        assert entered.wait(5)
+        assert ctrl.agent._sidechain_active
+        assert ctrl.agent.background_lock_held
+        assert ctrl.locked_elsewhere() is False
+
+        results = []
+        failures = []
+
+        def manual_remember():
+            try:
+                results.append(ctrl.remember())
+            except BaseException as exc:  # noqa: BLE001 - surfaced by the assertions below
+                failures.append(exc)
+
+        worker = threading.Thread(target=manual_remember, name="test-manual-remember", daemon=True)
+        worker.start()
+        deadline = time.time() + 5
+        while worker.is_alive() and not ctrl.busy and not failures and time.time() < deadline:
+            time.sleep(0.01)
+        assert failures == []
+        assert ctrl.busy
+        time.sleep(0.15)
+        assert worker.is_alive()
+        assert results == [] and failures == []
+        assert len(server.requests) == 1
+
+        release.set()
+        background.join(5)
+        worker.join(5)
+        assert not background.is_alive()
+        assert not worker.is_alive()
+        assert failures == []
+        assert len(server.requests) == 2
+        assert results[0]["result"] is True
+        assert results[0]["status"] == "completed"
+        assert results[0]["text"] == "manual remember finished"
+        assert ctrl.busy is False
+    finally:
+        release.set()
+        if ctrl is not None:
+            ctrl.close()
+        server.close()
+
+
+def test_manual_remember_lock_failure_is_a_controlled_result(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    try:
+        agent = make_agent(tmp_path, server)
+        holding = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with agent._session_lock():
+                holding.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_lock, name="test-lock-holder", daemon=True)
+        holder.start()
+        assert holding.wait(5)
+        result = agent.remember(manual=True)
+        assert result.status == "error"
+        assert "already running" in result.error
+        release.set()
+        holder.join(5)
+        assert not holder.is_alive()
+    finally:
+        server.close()
+
+
+def test_controller_remember_turns_runtime_failure_into_control_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    ctrl = None
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": server.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(tmp_path / "vault"), "auto_remember": False}})
+        ctrl = control.Controller(d, tmp_path / "work")
+        ctrl.agent.log_to_stderr = False
+
+        def broken_remember(*args, **kwargs):
+            raise RuntimeError("remember runtime failure")
+
+        monkeypatch.setattr(ctrl.agent, "remember", broken_remember)
+        with pytest.raises(control.ControlError, match="remember runtime failure"):
+            ctrl.remember()
+        assert ctrl.busy is False
+    finally:
+        if ctrl is not None:
+            ctrl.close()
+        server.close()

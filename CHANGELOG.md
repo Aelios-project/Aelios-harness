@@ -24,6 +24,10 @@ All notable changes to Freehand are recorded here. The format follows
   /handoff -> /remember offline.
 
 ### Fixed
+- Keyword memory notes are now removed without shifting the current image turn out of range, so direct attachments
+  are folded to placeholders instead of leaving base64 in the transcript.
+- Manual `/remember` now waits behind an in-process background memory sidechain, and runtime lock or sidechain
+  failures surface as controlled command errors.
 - Automatic and overflow handoff now rebase current-turn image tracking, so an attached image or `read_image` result
   from the same turn is folded to its placeholder instead of leaving base64 in the transcript.
 - Background automatic memory no longer makes the Controller report its own session lock as another window; new

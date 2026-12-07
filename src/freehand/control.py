@@ -564,6 +564,8 @@ class Controller:
             cancelled = True
         except SessionBusy as exc:
             raise ControlError(str(exc)) from None
+        except RuntimeError as exc:
+            raise ControlError(str(exc)) from None
         finally:
             with self.lock:
                 self.busy = False

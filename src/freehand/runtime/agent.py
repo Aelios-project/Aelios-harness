@@ -969,12 +969,19 @@ class Agent:
             self._memory_note = ""
             return False
         replacement = self.provider.note(note) if note else None
+        media_anchor = None
+        if self._media_active and 0 <= self._media_start < len(self.items):
+            media_anchor = self.items[self._media_start]
         for index in reversed(indices):
             del self.items[index]
         if replacement is not None:
             # Keep an existing note in its cache-friendly position; append it on first injection.
             at = indices[0] if indices and indices[0] <= len(self.items) else len(self.items)
             self.items.insert(at, replacement)
+        if media_anchor is not None:
+            # Memory-note edits move the current user item by a non-constant offset; follow its identity, not a number.
+            self._media_start = next((index for index, item in enumerate(self.items)
+                                      if item is media_anchor), self._media_start)
         self._memory_note = note
         self.context_est = None
         self.journal("memory_context", entries=[item["entry"]["id"] for item in result.get("entries", [])],
@@ -1045,24 +1052,28 @@ class Agent:
             if manual:
                 raise RuntimeError("wait for the current turn to finish before remembering")
             return _sidechain.Result(status="busy", error="a main turn is active")
-        if self._sidechain_active or self._summary_request is not None:
-            if manual:
-                raise RuntimeError("another model sidechain is already running")
+        if not manual and (self._sidechain_active or self._summary_request is not None):
             return _sidechain.Result(status="busy", error="another sidechain is active")
         if not self._memory_enabled():
             return _sidechain.Result(status="disabled", error="memory is not enabled for this session")
-        store = self.memory_store()
-        if store is None:
-            return _sidechain.Result(status="error", error="the memory vault is unavailable")
-        if manual:
-            try:
-                with self._session_lock(wait_for_background=True):
-                    return self._remember_sidechain(store, reason=reason)
-            except Cancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                return _sidechain.Result(status="error", error=str(exc))
-        return self._remember_sidechain(store, reason=reason)
+        if not manual:
+            store = self.memory_store()
+            if store is None:
+                return _sidechain.Result(status="error", error="the memory vault is unavailable")
+            return self._remember_sidechain(store, reason=reason)
+        try:
+            with self._session_lock(wait_for_background=True):
+                # A local background sidechain owns the lock; once it finishes, serialize this manual request.
+                if self._sidechain_active or self._summary_request is not None:
+                    return _sidechain.Result(status="busy", error="another sidechain is active")
+                store = self.memory_store()
+                if store is None:
+                    return _sidechain.Result(status="error", error="the memory vault is unavailable")
+                return self._remember_sidechain(store, reason=reason)
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return _sidechain.Result(status="error", error=str(exc))
 
     def _remember_sidechain(self, store: Any, *, reason: str) -> Any:
         try:
