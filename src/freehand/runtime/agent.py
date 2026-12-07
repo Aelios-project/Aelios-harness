@@ -54,6 +54,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import jobs as _jobs
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
@@ -62,6 +63,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import jobs as _jobs  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -207,6 +209,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "harness_tools": False,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -240,7 +243,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
-        "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "bash_timeout_s": "default seconds before a bash command is backgrounded in harness sessions, or killed in "
+                           "runtime-only sessions (bash may pass timeout_s per call)",
+        "harness_tools": "whether native coding tools such as job are available; session.new_config enables these",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -266,9 +271,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root") -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
-    specs = _tool_specs(user)
+def tool_specs(user: str = "root", harness_tools: bool = False) -> list[dict[str, Any]]:
+    """Model tools. Runtime-only sessions keep the one bash tool; coding sessions also get native job control."""
+    specs = _tool_specs(user, harness_tools=harness_tools)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
         "type": "string",
@@ -288,24 +293,59 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
         ),
     }
     params["required"].append("description")
+    if harness_tools:
+        specs.append({
+            "type": "function",
+            "name": "job",
+            "description": (
+                "Manage background bash jobs. action=list shows this session's jobs; action=read returns only bytes "
+                "appended after offset/cursor plus the next cursor and current status; action=stop kills a running "
+                "job's process group. Use the job_id and log path returned when bash continues after its timeout."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "read", "stop"]},
+                    "job_id": {"type": "string", "description": "required for read and stop"},
+                    "offset": {"type": "integer", "description": "byte cursor returned by an earlier read"},
+                    "cursor": {"type": "integer", "description": "alias for offset"},
+                    "limit": {"type": "integer", "description": "maximum log bytes to return (bounded)"},
+                    "all_sessions": {"type": "boolean", "description": "list jobs from every session"},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        })
     return specs
 
 
-def _tool_specs(user: str) -> list[dict[str, Any]]:
+def _tool_specs(user: str, harness_tools: bool = False) -> list[dict[str, Any]]:
+    if harness_tools:
+        description = (
+            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr "
+            "and the exit code. If it is still running after timeout_s seconds, it continues in the background; the "
+            "result includes its job_id and log path. Use the job tool to read new output, check status, or stop it. "
+            "Explicitly interrupting the turn still kills the active command."
+        )
+        timeout_description = "seconds to wait before continuing the command as a background job"
+    else:
+        description = (
+            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr "
+            "and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a "
+            "job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG "
+            "later."
+        )
+        timeout_description = "seconds before the command is killed"
     return [
     {
         "type": "function",
         "name": "bash",
-        "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
-        ),
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "timeout_s": {"type": "integer", "description": timeout_description},
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -394,6 +434,16 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     t = args.get("timeout_s") if name == "bash" else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return "bash: timeout_s must be a number of seconds; nothing was run"
+    if name == "job":
+        action = args.get("action")
+        if action not in ("list", "read", "stop"):
+            return "job: action must be one of list, read, stop; nothing was run"
+        if action in ("read", "stop") and not isinstance(args.get("job_id"), str):
+            return f"job: {action} requires a job_id string; nothing was run"
+        for key in ("offset", "cursor", "limit"):
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                return f"job: {key} must be an integer; nothing was run"
     return None
 
 
@@ -558,6 +608,14 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     removed = len(text) - head - tail
     where = f"; full output: {full_path}" if full_path else ""
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
+
+
+def tail_end(text: str, limit: int, full_path: str | None) -> str:
+    """The bounded end of a still-growing command's output, where the latest progress is."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    where = f"; full output: {full_path}" if full_path else ""
+    return f"…[{len(text) - limit} chars omitted{where}]…\n" + text[-limit:]
 
 
 class ModelError(Exception):
@@ -736,6 +794,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self.job_store = _jobs.JobStore(session_id=self.h.name)   # no I/O until a command outlives its wait
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
@@ -755,7 +814,7 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        return tool_specs(self.user, harness_tools=bool(self.cfg.get("harness_tools")))
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -1482,7 +1541,8 @@ class Agent:
         try:
             timeout = int(float(raw_timeout))
         except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+            return (f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                    "the command was not run")
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
@@ -1496,6 +1556,8 @@ class Agent:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        background = False
+        killed = False
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
@@ -1510,7 +1572,6 @@ class Agent:
                     os.killpg(p.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
-            killed = False
             try:
                 rc = p.wait(timeout=timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
@@ -1521,15 +1582,20 @@ class Agent:
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
-                killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                rc = p.wait()
+                if self.cfg.get("harness_tools") and not self._cancel.is_set():
+                    background = True
+                else:
+                    killed = True
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    rc = p.wait()
             finally:
                 with self._cancel_lock:
                     self._proc = None
+        if background:
+            return self._backgrounded_bash(p, cmd, cwd, timeout, outfile, t1)
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1537,22 +1603,110 @@ class Agent:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
+        text = self._read_bash_output(outfile, cmd)
+        self.meta["bash_calls"] += 1
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text),
+                     output=str(outfile))
+        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _read_bash_output(self, outfile: Path, cmd: str) -> str:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
                 raw = f.read()
             else:
-                raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
+                raw = (f.read(2_000_000)
+                       + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode())
                 f.seek(size - 2_000_000)
                 raw += f.read()
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
-        text = text[len(prefix):] if text.startswith(prefix) else text
+        return text[len(prefix):] if text.startswith(prefix) else text
+
+    def _backgrounded_bash(self, p: subprocess.Popen, cmd: str, cwd: str, timeout: int,
+                           outfile: Path, started: float) -> str:
+        """Detach a command that reached timeout_s, with a live log and a daemon waiter in this process."""
+        identity = _jobs.process_identity(p.pid)
+        job = self.job_store.create_job(
+            session_id=self.h.name, command=cmd, cwd=cwd, pid=p.pid, pgid=p.pid,
+            start_identity=identity, timeout_s=timeout,
+        )
+        share = _jobs.share_output(outfile, Path(job["log_path"]))
+        thread = threading.Thread(
+            target=self._watch_background_job,
+            args=(p, job["id"], cmd, started),
+            name=f"freehand-{job['id']}",
+            daemon=True,
+        )
+        thread.start()
+        text = self._read_bash_output(outfile, cmd)
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        shown = tail_end(text, limit, str(job["log_path"]))
+        dur = now() - started
         self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        self.journal("tool_result", tool="bash", exit_code=None, background_job=job["id"], timeout_s=timeout,
+                     duration_s=round(dur, 1), chars=len(text), output=str(job["log_path"]), share=share)
+        lines = [shown.rstrip("\n")] if shown.strip() else []
+        lines.extend([
+            f"[still running after {timeout}s; it continues in the background]",
+            f"job_id: {job['id']}",
+            f"status: {job['status']}",
+            f"log: {job['log_path']}",
+        ])
+        return "\n".join(lines)
+
+    def _watch_background_job(self, p: subprocess.Popen, job_id: str, cmd: str, started: float) -> None:
+        try:
+            rc = p.wait()
+        except Exception:  # noqa: BLE001
+            self.job_store.finish(job_id, None)
+            return
+        self.job_store.finish(job_id, rc)
+        if self.post_bash_hook:
+            try:
+                self.post_bash_hook(cmd, rc, now() - started)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def tool_job(self, args: dict[str, Any]) -> str:
+        """The native coding tool's thin entry point; lifecycle and bounded reads live in jobs.py."""
+        action = str(args.get("action") or "").strip().lower()
+        try:
+            if action == "list":
+                raw_limit = args.get("limit")
+                limit = 20 if raw_limit is None else int(raw_limit)
+                if limit < 1:
+                    raise _jobs.JobError("limit must be positive")
+                listed = self.job_store.list(
+                    session_id=self.h.name,
+                    all_sessions=args.get("all_sessions") is True,
+                    limit=min(limit, _jobs.MAX_LIST),
+                )
+                return _jobs.format_list(listed)
+            if action not in ("read", "stop"):
+                return "job: action must be one of list, read, stop"
+            job_id = args.get("job_id")
+            if not isinstance(job_id, str) or not job_id.strip():
+                return f"job: {action} requires a job_id"
+            if action == "stop":
+                return _jobs.format_stop(self.job_store.stop(job_id))
+            raw_offset = args.get("offset", args.get("cursor", 0))
+            offset = int(raw_offset or 0)
+            if offset < 0:
+                raise _jobs.JobError("offset/cursor must be a non-negative byte offset")
+            configured = int(self.cfg.get("tool_output_max_chars") or 40000)
+            raw_limit = args.get("limit")
+            limit = configured if raw_limit is None else int(raw_limit)
+            if limit < 1:
+                raise _jobs.JobError("limit must be positive")
+            result = self.job_store.read(job_id, offset=offset, limit=min(limit, configured, _jobs.MAX_READ_BYTES))
+            return _jobs.format_read(result)
+        except _jobs.JobError as exc:
+            return f"job: {exc}"
+        except (TypeError, ValueError):
+            return "job: invalid job arguments; expected action, job_id, and integer offset/cursor/limit"
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1808,6 +1962,8 @@ class Agent:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif name == "job" and self.cfg.get("harness_tools"):
+                            result = self.tool_job(args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:

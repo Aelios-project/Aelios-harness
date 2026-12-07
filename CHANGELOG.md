@@ -11,6 +11,9 @@ All notable changes to Freehand are recorded here. The format follows
   README remains the reference.
 - Aelios Harness derives from FreeHand under AGPL-3.0-only, with the full license in `LICENSE-AGPL.md` and the
   original MIT license preserved in `LICENSE`.
+- Harness sessions now keep commands that pass their wait timeout alive as background jobs. The `job` tool lists
+  them, reads incremental output with a byte cursor, and stops their process groups. State and logs live under
+  `$FREEHAND_HOME/jobs`.
 
 ### Fixed
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before

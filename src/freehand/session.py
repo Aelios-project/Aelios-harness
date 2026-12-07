@@ -408,7 +408,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     prov = providers.get(name)
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
-                              "auth": "auto",
+                              "auth": "auto", "harness_tools": True,
                               "api_key_env": prov.api_key_env, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
