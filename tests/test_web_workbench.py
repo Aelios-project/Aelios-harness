@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from freehand import server, session
+from freehand import projects, server, session
 from test_server import Client
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -188,7 +188,7 @@ def test_overview_commits_shows_the_branch_and_settings_is_one_window(client, ch
     # the side panel's tabs
     chrome_page.eval("freehandPanels.openPanel('git')")
     chrome_page.wait_for("[...document.querySelectorAll('.drawer-tabs button')].map((b) => b.textContent).join() "
-                         "=== 'Changes,Files,Git,Preview'")
+                         "=== 'Changes,Files,Git,Memory,Preview'")
     # the workbench's pages are in the settings window, and a question it asks opens over it
     chrome_page.eval("void openSettings('trash')")
     chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .workbench[data-section=trash]'))")
@@ -372,3 +372,56 @@ def test_a_turn_says_what_it_is_doing():
     now = doing({"type": "model_call"}, doing({"type": "tool_end"}, now))
     assert now == {"kind": "thinking", "label": "Build the site"}
     assert doing({"type": "turn_end"}, now) is None
+
+
+def test_memory_panel_renders_and_saves_white_box_files(client, chrome_page, isolated_home):
+    record = projects.create("Web Memory", client.hub.cwd, instructions="Initial project rules")
+    projects.write_knowledge(record, "guide.md", "# Guide\nShared with every thread.\n")
+    first = create(client)
+    start(chrome_page, client, first)
+    # The project row exposes Project/Thread semantics, and New thread creates a session carrying the project id.
+    menu = json.dumps("project:" + str(client.hub.cwd))
+    chrome_page.wait_for(f"[...document.querySelectorAll('[data-menu]')].some((n) => n.dataset.menu === {menu})")
+    chrome_page.eval(f"[...document.querySelectorAll('[data-menu]')].find((n) => n.dataset.menu === {menu}).click()")
+    chrome_page.eval("[...document.querySelectorAll('.pop button')]"
+                     ".find((b) => b.textContent === 'New thread').click()")
+    chrome_page.wait_for(f"view.session && view.session !== {json.dumps(first)}")
+    sid = chrome_page.eval("view.session")
+    assert session.info(session.sessions_dir() / sid)["project_id"] == record["slug"]
+    chrome_page.eval("freehandWorkbench.open('memory')")
+    chrome_page.wait_for("[...document.querySelectorAll('.workbench')].some((w) => w.isConnected && "
+                         "w.dataset.section === 'memory' && w.textContent.includes('project:web-memory'))")
+    assert "Initial project rules" == chrome_page.eval(
+        "[...document.querySelectorAll('.workbench[data-section=memory] .wb-field')]"
+        ".find((f) => f.querySelector('span')?.textContent === 'instructions.md')"
+        ".querySelector('textarea').value")
+    assert "guide.md" in chrome_page.eval(
+        "document.querySelector('.workbench[data-section=memory]').textContent")
+    chrome_page.eval("""
+      window.memPanel = () => [...document.querySelectorAll('.workbench')]
+        .find((w) => w.isConnected && w.dataset.section === 'memory');
+      window.memField = (name) => [...memPanel().querySelectorAll('.wb-field')]
+        .find((f) => f.querySelector('span')?.textContent === name)?.querySelector('textarea,input');
+      window.memClick = (label) => [...memPanel().querySelectorAll('button')]
+        .find((b) => b.textContent === label)?.click();
+      memField('core.md').value = '# Core from the browser';
+      memClick('Save core.md');
+    """)
+    wait_until(lambda: (isolated_home / "memory" / "core.md").is_file()
+               and (isolated_home / "memory" / "core.md").read_text() == "# Core from the browser",
+               what="core.md to be saved")
+    chrome_page.eval("memField('instructions.md').value = 'Browser project rules'; memClick('Save instructions');")
+    wait_until(lambda: projects.read_instructions(projects.get(record["slug"])) == "Browser project rules",
+               what="instructions.md to be saved")
+    chrome_page.eval("memField('New entry title').value = 'Browser entry';"
+                     "memField('New entry content').value = 'Created in the panel.'; memClick('Create entry');")
+    wait_until(lambda: (isolated_home / "memory" / "entries" / "Browser entry.md").is_file(),
+               what="the entry file to be written")
+    chrome_page.eval("""
+      const box = memPanel().querySelector('.memory-knowledge');
+      box.querySelector('textarea').value = '# Guide\\nEdited in the panel.';
+      [...box.querySelectorAll('button')].find((b) => b.textContent === 'Save file').click();
+    """)
+    wait_until(lambda: projects.read_knowledge(record, "guide.md") == "# Guide\nEdited in the panel.",
+               what="the knowledge file to be saved")
+    assert not chrome_page.exceptions

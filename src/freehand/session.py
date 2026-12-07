@@ -23,6 +23,7 @@ except ImportError:
 
 from freehand.runtime import auth, handoff, memory, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand import projects as project_store
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -394,8 +395,24 @@ def context_window(model: str) -> int | None:
             or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower()))
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               project_record: dict[str, Any] | None = None, project_id: str | None = None,
+               detect_project: bool = True, project: dict[str, Any] | bool | None = None) -> dict[str, Any]:
+    """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
+
+    A project record fixes the session's identity for memory: project_id and project_scope are derived once from
+    its immutable slug, so renaming the project later cannot move its memory.
+    """
+    if isinstance(project, dict):
+        project_record = project
+    elif project is False:
+        detect_project = False
+    record = project_record
+    requested = project_id or (overrides or {}).get("project_id")
+    if record is None and isinstance(requested, str) and requested:
+        record = project_store.get(requested)
+    if record is None and detect_project and not requested:
+        record = project_store.find_by_path(cwd)
     settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
@@ -441,23 +458,45 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["memory"] = {**memory_defaults, **saved_memory}
     if not config["memory"].get("vault"):
         config["memory"]["vault"] = memory_defaults["vault"]
+    config["project_id"] = record["slug"] if record else (requested if isinstance(requested, str) else None)
+    if record:
+        config["project_scope"] = project_store.scope_for(record["slug"])
+    else:
+        # An explicit runtime override (tests, embedded sessions) keeps its scope; ordinary sessions are global.
+        explicit_scope = (overrides or {}).get("project_scope")
+        config["project_scope"] = (explicit_scope.strip() if isinstance(explicit_scope, str)
+                                   and explicit_scope.strip() else "global")
     return config
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool | dict[str, Any] = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           project_record: dict[str, Any] | None = None, project_id: str | None = None) -> Path:
+    if isinstance(project, dict):                   # a caller may pass the record as the project argument
+        project_record = project
+        project = True
+    if project_record is None and project_id:
+        project_record = project_store.get(project_id)
+        if project_record is None:
+            raise project_store.ProjectError("No such project.")
+    if not project:
+        project_record = None
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
     if cwd is None:
         project = False
+        project_record = None
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if project and project_record is None:
+        project_record = project_store.find_by_path(cwd)
+    config = new_config(cwd, interactive=interactive, overrides=overrides, project_record=project_record,
+                        detect_project=False)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -467,7 +506,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
     info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive,
+            "project_id": config.get("project_id")}
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})
@@ -889,11 +929,19 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     return list(found.values())
 
 
-def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> str:
+def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
+                  project_id: str | None = None,
+                  project_record: dict[str, Any] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
+    A project record (or project_id) adds its own instructions.md and shared knowledge index, which live outside
+    the repository and are shared by every thread of that project.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
+    if isinstance(project, dict):                        # the project record is the natural thing to pass
+        project_record = project
+        project = True
+    record = project_record or (project_store.get(project_id) if project_id else None)
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
@@ -902,6 +950,8 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> st
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
+    if record:
+        parts.append(project_store.context_section(record, max_chars))
     listed = skills(cwd, project)
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)

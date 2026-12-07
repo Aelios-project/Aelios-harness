@@ -2,6 +2,7 @@
 "use strict";
 (() => {
   const sections = [["files", "Files", "文件"], ["git", "Git", "Git"], ["terminal", "Terminal", "终端"],
+    ["memory", "Memory / Knowledge", "记忆 / 知识"],
     ["preview", "Web preview", "网页预览"], ["tasks", "Activity", "活动"], ["workspaces", "Workspaces", "工作空间"],
     ["usage", "Usage", "用量"], ["trash", "Trash", "废纸篓"],
     ["skills", "Skills", "技能管理"], ["appearance", "Appearance", "外观"],
@@ -173,7 +174,7 @@
     body.dataset.section = key;
     openDrawer("workbench", label(key), [iconButton("refresh", tr("Refresh", "刷新"), () => open(key), "refresh")],
       [body]);
-    if (["files", "git", "preview"].includes(key) && !sid) { explainFolder(body); return; }
+    if (["files", "git", "preview", "memory"].includes(key) && !sid) { explainFolder(body); return; }
     body.append(text(tr("Loading…", "加载中…")));
     try {
       await panels[key](body, sid);
@@ -334,6 +335,110 @@
     return box;
   }
   const panels = {
+    async memory(body, sid) {
+      const area = (title, value, rows = 8) => {
+        const part = field(title, value || "", "textarea");
+        part.input.rows = rows;
+        part.input.spellcheck = false;
+        return part;
+      };
+      const draw = async () => {
+        const data = await request("memory", {}, sid);
+        if (!active(body)) return;
+        body.replaceChildren();
+        const scope = el("p", "lede", `${tr("Memory scope", "记忆作用域")}: ${data.scope}`);
+        scope.dataset.scope = data.scope;
+        body.append(scope);
+        if (data.project) {
+          body.append(text(`${data.project.name} · ${data.project.path}`, "sub"));
+        } else {
+          body.append(text(tr("This conversation uses global memory only.",
+            "此会话仅使用全局记忆。"), "sub"));
+        }
+        const core = area("core.md", data.core.content, 10);
+        body.append(heading("core.md"), core.wrap,
+          actions(tr("Shared by every project.", "所有项目共享。"),
+            button(tr("Save core.md", "保存 core.md"), async () => {
+              await post("memory", { target: "core", content: core.input.value }, sid);
+              toast(tr("core.md saved", "core.md 已保存"));
+            })));
+        if (data.instructions) {
+          const instructions = area("instructions.md", data.instructions.content, 10);
+          body.append(heading("instructions.md"), instructions.wrap,
+            actions(tr("Project instructions, shared by all its threads.", "项目指令，所有线程共享。"),
+              button(tr("Save instructions", "保存指令"), async () => {
+                await post("memory", { target: "instructions", content: instructions.input.value }, sid);
+                toast(tr("Project instructions saved", "项目指令已保存"));
+              })));
+        }
+        body.append(heading(tr("World book entries", "世界书条目"),
+          button(tr("Refresh", "刷新"), () => draw())));
+        if (!data.entries.length) {
+          body.append(text(tr("No entries in this scope yet.", "此作用域还没有条目。"), "lede empty"));
+        }
+        for (const entry of data.entries) {
+          const box = el("div", "card memory-entry");
+          const title = field(tr("Entry title", "条目标题"), entry.name);
+          const content = area(tr("Entry content", "条目内容"), entry.content, 8);
+          const meta = el("p", "sub", `${entry.scope} · ${entry.path}`);
+          const save = button(tr("Save entry", "保存条目"), async () => {
+            await post("memory", { target: "entry", id: entry.id, name: title.input.value,
+              content: content.input.value, scope: entry.scope }, sid);
+            toast(tr("Entry saved", "条目已保存"));
+          });
+          box.append(title.wrap, meta, content.wrap, actions("", save));
+          body.append(box);
+        }
+        const freshTitle = field(tr("New entry title", "新条目标题"), "");
+        const freshContent = area(tr("New entry content", "新条目内容"), "", 5);
+        body.append(heading(tr("New entry", "新建条目")), freshTitle.wrap, freshContent.wrap,
+          actions(tr("Created in this memory scope.", "在当前记忆作用域创建。"),
+            button(tr("Create entry", "创建条目"), async () => {
+              if (!freshTitle.input.value.trim()) {
+                toast(tr("Give the entry a title.", "请填写条目标题。"));
+                return;
+              }
+              await post("memory", { target: "entry", name: freshTitle.input.value.trim(),
+                content: freshContent.input.value }, sid);
+              toast(tr("Entry created", "条目已创建"));
+              await draw();
+            })));
+        if (data.project) {
+          body.append(heading(tr("Knowledge files", "知识文件")));
+          if (!data.knowledge.length) {
+            body.append(text(tr("No knowledge files yet.", "还没有知识文件。"), "lede empty"));
+          }
+          for (const file of data.knowledge) {
+            const box = el("div", "card memory-knowledge");
+            box.append(el("p", "sub", `${file.path} · ${file.bytes} bytes${file.text ? "" : " · binary"}`));
+            if (file.text) {
+              const content = area(file.path, file.content || "", 6);
+              box.append(content.wrap, actions("",
+                button(tr("Save file", "保存文件"), async () => {
+                  await post("memory", { target: "knowledge", path: file.path, content: content.input.value }, sid);
+                  toast(tr("Knowledge file saved", "知识文件已保存"));
+                })));
+            } else {
+              box.append(text(tr("Binary or too large to edit here.", "二进制或过大，无法在此编辑。"),
+                "sub"));
+            }
+            body.append(box);
+          }
+          const path = field(tr("Knowledge path", "知识路径"), "notes.md");
+          const content = area(tr("Knowledge content", "知识内容"), "", 6);
+          body.append(heading(tr("Add knowledge file", "添加知识文件")), path.wrap, content.wrap,
+            actions(tr("UTF-8 text, relative to knowledge/.", "UTF-8 文本，相对于 knowledge/。"),
+              button(tr("Save knowledge file", "保存知识文件"), async () => {
+                await post("memory", { target: "knowledge", path: path.input.value.trim(),
+                  content: content.input.value }, sid);
+                toast(tr("Knowledge file saved", "知识文件已保存"));
+                await draw();
+              })));
+        }
+      };
+      body.append(text(tr("Loading…", "加载中…")));
+      await draw();
+    },
     async files(body, sid) {
       // where the list was, per conversation: back from a file, or the tab opened again, it is there still
       let { folder, root, order, mode } = filesAt.get(sid) || { folder: ".", root: "work", order: "name", mode: "all" };

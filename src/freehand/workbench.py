@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, session, workbench_state
+from freehand import __version__, projects, session, workbench_state
 from freehand.runtime import auth
 from freehand.terminals import Terminal
 
@@ -295,6 +295,92 @@ class Workbench:
             if Path(record.get("cwd") or "/").resolve() == cwd.resolve():
                 require(not locked(record["path"]), "A session is working in this folder.", 409)
 
+    def memory_state(self, data: dict) -> dict:
+        """The white-box memory shared with the model: core.md, this project's scope and entries, instructions and
+        knowledge. Reads go through the session's own MemoryStore, so the panel and the native tools share one index."""
+        c, _ = self.context(data)
+        cfg = c.agent.cfg
+        project_id = cfg.get("project_id") or session.info(c.dir).get("project_id")
+        record = projects.get(project_id) if project_id else None
+        scope = cfg.get("project_scope") or (record["scope"] if record else "global")
+        store = c.agent.memory_store()
+        if store is None:
+            raise WorkbenchError("Memory is not enabled for this conversation.", 409)
+        store.sync()
+        entries = []
+        for entry in store.list_entries(scope=scope, include_disabled=True, limit=500)["entries"]:
+            payload = store.entry_payload(entry)
+            payload["path"] = store.entry_file_path(entry)
+            entries.append(payload)
+        knowledge = []
+        if record:
+            for item in projects.list_knowledge(record):
+                row = dict(item)
+                if item["text"]:
+                    try:
+                        row["content"] = projects.read_knowledge(record, item["path"])
+                    except (projects.ProjectError, OSError):
+                        row["text"] = False
+                knowledge.append(row)
+        return {
+            "scope": scope,
+            "project": {key: record[key] for key in ("slug", "name", "path", "scope")} if record else None,
+            "vault": str(store.root),
+            "core": store.get_core(),
+            "instructions": {"path": str(projects.instructions_path(record)),
+                             "content": projects.read_instructions(record)} if record else None,
+            "entries": entries,
+            "knowledge": knowledge,
+            "history": projects.history(record) if record else [],
+        }
+
+    def memory_save(self, data: dict) -> dict:
+        """A person's edit, recorded with actor=user and mirrored to the Markdown vault immediately."""
+        c, _ = self.context(data)
+        cfg = c.agent.cfg
+        project_id = cfg.get("project_id") or session.info(c.dir).get("project_id")
+        record = projects.get(project_id) if project_id else None
+        scope = cfg.get("project_scope") or (record["scope"] if record else "global")
+        store = c.agent.memory_store()
+        if store is None:
+            raise WorkbenchError("Memory is not enabled for this conversation.", 409)
+        store.sync()
+        target = data.get("target") or data.get("kind")
+        if target == "core":
+            content = data.get("content")
+            require(isinstance(content, str), "Core content must be text.")
+            store.edit_core(content=content, actor="user", reason="workbench edit")
+            return {"ok": True}
+        if target == "instructions":
+            require(record is not None, "This conversation does not belong to a project.", 409)
+            content = data.get("content")
+            require(isinstance(content, str), "Instructions must be text.")
+            projects.write_instructions(record, content)
+            return {"ok": True}
+        if target == "entry":
+            patch = {key: data[key] for key in ("name", "content", "keywords", "refs", "scope")
+                     if key in data}
+            entry_id = data.get("id")
+            if entry_id:
+                current = store.get_entry(str(entry_id))
+                require(current is not None and current["scope"] in ("global", scope),
+                        "That entry is not in this conversation's memory scope.", 404)
+                entry = store.update_entry(str(entry_id), patch, actor="user")
+            else:
+                require(isinstance(patch.get("name"), str) and patch["name"].strip(),
+                        "An entry needs a title.")
+                patch.setdefault("scope", scope)
+                require(patch.get("scope") in ("global", scope),
+                        "An entry must use global or this project's scope.")
+                entry = store.create_entry(patch, actor="user")
+            return {"ok": True, "id": entry["id"], "path": store.entry_file_path(entry)}
+        if target == "knowledge":
+            require(record is not None, "This conversation does not belong to a project.", 409)
+            require(isinstance(data.get("content"), str), "Knowledge content must be text.")
+            row = projects.write_knowledge(record, data.get("path"), data.get("content"))
+            return {"ok": True, "knowledge": row}
+        raise WorkbenchError("Unknown memory edit.")
+
     def get(self, action: str, data: dict) -> dict:
         if action == "connections":
             from freehand import connections
@@ -364,12 +450,14 @@ class Workbench:
                     continue
                 rows.append({"name": path.parent.name, "text": path.read_text(encoding="utf-8"), "path": str(path)})
             return {"items": rows}
-        if action in ("git-summary", "scripts"):
+        if action == "git-summary" or action == "scripts":
             _, cwd, project = self.place(data)
             if action == "scripts":
                 return {"items": scripts(project), "project": project}
             from freehand import gitflow
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
+        if action == "memory":
+            return self.memory_state(data)
         c, cwd = self.context(data)
         if action == "files":
             base = c.dir if data.get("root") == "session" else cwd
@@ -538,6 +626,8 @@ class Workbench:
             _, _, project = self.place(data)
             require(project, "Project scripts belong to a project; this conversation has none.", 409)
             return {"items": save_scripts(project, data.get("items"))}
+        if action == "memory":
+            return self.memory_save(data)
         c, cwd = self.context(data)
         if action == "terminal":
             operation = data.get("action")

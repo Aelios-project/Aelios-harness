@@ -741,7 +741,8 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted) + text
+            text = session.context_block(self.cwd, project=trusted,
+                                          project_id=self.agent.cfg.get("project_id")) + text
             self.fresh = False
         t0 = time.time()
         try:

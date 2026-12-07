@@ -17,12 +17,11 @@ All notable changes to Freehand are recorded here. The format follows
 - Harness sessions can open local images or stored media keys with `read_image`. Images are sniffed by magic bytes,
   resized before sending when needed, summarized by the model in hidden `<pic-summary>` blocks, and folded to stable
   text placeholders after the turn so later requests do not carry base64 payloads.
-- New interactive sessions also maintain an Aelios Lite compatible white-box memory vault under
-  `$FREEHAND_HOME/memory`. Core and entries stay as readable Markdown with a SQLite FTS5 trigram index, project-scoped
-  constant/keyword context is injected automatically, and visible chat is archived without provider fingerprints.
-  Native `list_entries`, `recall`, `get_entry`, `search_chat`, `write_entry`, `edit_entry`, and `edit_core` tools are
-  available to the model. `/remember`, a six-turn automatic check, and an idle check ask the same model to write
-  durable decisions through an isolated sidechain.
+- Claude-Projects-style workspaces: `$FREEHAND_HOME/projects/<slug>` now holds an immutable `project:<slug>` memory scope,
+  `instructions.md` and a shared `knowledge/` directory. The web sidebar creates Projects and independent Threads,
+  and a Memory / Knowledge workbench panel edits core.md, world-book entries, instructions and knowledge files with
+  user actor history. `scripts/smoke_aelios_harness.py` exercises Project -> Thread -> read_image folding ->
+  /handoff -> /remember offline.
 
 ### Fixed
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before

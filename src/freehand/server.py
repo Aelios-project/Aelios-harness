@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import __version__, export, mcp, modelicons, projects, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import plan_signs
@@ -297,7 +297,10 @@ class Hub:
                 rows.setdefault(folder, []).append(self.row(s))
         for listed in rows.values():
             listed.sort(key=lambda r: not r["pinned"])         # stable: pinned first, each part newest first
-        fresh = [p for p in dict.fromkeys(([str(cwd)] if cwd else []) + list(reversed(saved.get("added") or [])))
+        records = {str(Path(record["path"]).resolve()): record for record in projects.list_projects()}
+        defined = [record["path"] for record in records.values()]
+        fresh = [p for p in dict.fromkeys(([str(cwd)] if cwd else []) + defined
+                                          + list(reversed(saved.get("added") or [])))
                  if p not in rows and Path(p).is_dir()]
         hidden = set(saved.get("hidden") or []) - {str(cwd)}
         every = set(every)
@@ -305,11 +308,18 @@ class Hub:
         # two folders of one name (~/a/proj, ~/b/proj) read as two "proj": the one above tells them apart
         names = [Path(p).name or p for p in shown]
         twice = {n for n in names if names.count(n) > 1}
-        return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if n in twice and Path(p).parent.name else n,
-                 "missing": not Path(p).is_dir(),
-                 "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
-                 "count": len(rows.get(p, [])), "archived": archived.get(p, 0)}
-                for p, n in list(zip(shown, names))[:max(limit, 1)]]
+        out = []
+        for p, n in list(zip(shown, names))[:max(limit, 1)]:
+            record = records.get(str(Path(p).resolve()))
+            row = {"path": p, "name": f"{Path(p).parent.name}/{n}" if n in twice and Path(p).parent.name else n,
+                   "missing": not Path(p).is_dir(),
+                   "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
+                   "count": len(rows.get(p, [])), "archived": archived.get(p, 0)}
+            if record:
+                row.update(name=record["name"], project_id=record["slug"], slug=record["slug"],
+                           scope=record["scope"])
+            out.append(row)
+        return out
 
     def row(self, s: dict[str, Any]) -> dict[str, Any]:
         """A session as the sidebar lists it."""
@@ -381,6 +391,34 @@ class Hub:
                                               "hidden": hidden if listed else hidden + [path]})
         return path
 
+    def project_sessions(self) -> list[dict[str, Any]]:
+        """Every session on disk, including an empty thread just created and not yet listed in the sidebar."""
+        found = {record["id"]: record for record in self.listed_sessions()}
+        root = session.sessions_dir()
+        if root.is_dir():
+            for directory in root.iterdir():
+                if directory.is_dir() and directory.name not in found and (directory / "session.json").is_file():
+                    record = session.info(directory)
+                    if record:
+                        found[directory.name] = record
+        return list(found.values())
+
+    def project_definitions(self) -> list[dict[str, Any]]:
+        """Every Project, with its immutable slug/scope and how many threads belong to it."""
+        counts: dict[str, int] = {}
+        for record in self.project_sessions():
+            project_id = record.get("project_id")
+            if project_id and record.get("interactive"):
+                counts[project_id] = counts.get(project_id, 0) + 1
+        return [{**record, "threads": counts.get(record["slug"], 0),
+                 "count": counts.get(record["slug"], 0),
+                 "missing": not Path(record["path"]).is_dir()}
+                for record in projects.list_projects()]
+
+    def project_threads(self, project_id: str) -> list[dict[str, Any]]:
+        return [self.row(record) for record in self.project_sessions()
+                if record.get("project_id") == project_id and record.get("interactive")]
+
     def found_projects(self, q: str, cwd: Path | None) -> list[dict[str, Any]]:
         """The sidebar's projects whose folder name has *q* in it, for the search to offer them."""
         needle = q.strip().lower()
@@ -390,9 +428,10 @@ class Hub:
                 for p in self.projects(cwd, limit=10**6) if needle in p["name"].lower() and not p["missing"]][:10]
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
+        current = projects.find_by_path(cwd) if cwd else None
         found = self.listed_sessions()
-        projects = self.projects(cwd, limit=10**6, every=every, found=found)
-        listed = {p["path"] for p in projects}           # a project taken off the sidebar takes its pins with it
+        project_rows = self.projects(cwd, limit=10**6, every=every, found=found)
+        listed = {p["path"] for p in project_rows}       # a project taken off the sidebar takes its pins with it
         loose = [s for s in found if s.get("interactive") and session.project_path(s) is None]
         archived = sum(bool(s.get("archived")) for s in loose)
         loose = sorted((self.row(s) for s in loose if not s.get("archived")), key=lambda r: not r["pinned"])
@@ -402,16 +441,19 @@ class Hub:
         # every pinned conversation, from any project or none, also above both lists: newest first, as found is
         pinned = [self.row(s) for s in found if s.get("interactive") and s.get("pinned") and not s.get("archived")
                   and (session.project_path(s) is None or session.project_path(s) in listed)]
-        total, projects = len(projects), projects[:max(limit, 1)]
-        rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
+        total, project_rows = len(project_rows), project_rows[:max(limit, 1)]
+        rows = (next((p["sessions"] for p in project_rows if p["path"] == str(cwd)), []) if cwd
+                else no_project["sessions"])
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
-                "projects": projects, "projects_total": total, "pinned": pinned,
+                "projects": project_rows, "projects_total": total, "pinned": pinned,
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
+                "project_id": current["slug"] if current else None,
+                "project_scope": current["scope"] if current else "global",
                 "efforts": list(ui.EFFORTS),
                 "theme": settings.get("web_theme") or "dark",
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
@@ -618,12 +660,25 @@ class Hub:
             found.append((str(name), path.read_bytes()))
         return found
 
-    def create(self, cwd: Path | None, worktree: Any = None) -> Controller:
+    def create(self, cwd: Path | None, worktree: Any = None,
+               project_id: str | None = None) -> Controller:
         """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
         skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
-        (code "needs_trust")."""
+        (code "needs_trust"). A project id makes this a thread of that project, with its immutable memory scope."""
         if self.workbench.config_problem():
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
+        record = projects.get(project_id) if project_id else None
+        if project_id and record is None:
+            raise ApiError(404, "No such project.")
+        if record is not None:
+            folder = Path(record["path"])
+            if not folder.is_dir():
+                raise ApiError(400, "The project's folder no longer exists.")
+            if cwd is not None and cwd.resolve() != folder.resolve():
+                raise ApiError(400, "A thread of this project starts in the project's folder.")
+            cwd = folder
+        elif cwd is not None:
+            record = projects.find_by_path(cwd)
         if cwd is not None and session.trust(cwd) is None:
             raise ApiError(409, "Do you trust the files in this folder?", "needs_trust",
                            project=session.project_key(cwd))
@@ -634,9 +689,10 @@ class Hub:
             base = str(worktree.get("base") or "")
             target = gitflow.new_worktree(cwd, worktree.get("branch"), base)
             d = session.create(target, interactive=True, worktree={"project": cwd, "branch": worktree["branch"],
-                                                                   "base": base}, web=True)
+                                                                   "base": base}, web=True,
+                               project_record=record)
         else:
-            d = session.create(cwd, interactive=True, web=True)
+            d = session.create(cwd, interactive=True, web=True, project_record=record)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
@@ -790,6 +846,21 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("all_no_project") == "1":
                 every.append(None)
             self.json(hub.overview(hub.location(query), limit, every))
+        elif parts == ["api", "projects"]:
+            rows = hub.project_definitions()
+            self.json({"projects": rows, "items": rows})
+        elif len(parts) == 3 and parts[:2] == ["api", "projects"]:
+            record = projects.get(parts[2])
+            if record is None:
+                raise ApiError(404, "No such project.")
+            self.json({**record, "project": record, "instructions": projects.read_instructions(record),
+                       "knowledge": projects.list_knowledge(record),
+                       "threads": hub.project_threads(record["slug"])})
+        elif len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "threads":
+            record = projects.get(parts[2])
+            if record is None:
+                raise ApiError(404, "No such project.")
+            self.json({"project": record, "threads": hub.project_threads(record["slug"])})
         elif parts == ["api", "models"]:              # before there is a session: what one started here could use
             cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
             try:
@@ -1001,8 +1072,64 @@ class Handler(BaseHTTPRequestHandler):
             session.set_trust(hub.folder(data.get("cwd")), bool(data.get("trusted")))
             return {"ok": True}
         if parts == ["api", "sessions"]:
+            project_id = data.get("project_id") or data.get("projectId")
+            if project_id:
+                cwd = hub.folder(data["cwd"]) if data.get("cwd") else None
+                return {"id": hub.create(cwd, data.get("worktree"), project_id=str(project_id)).dir.name}
             return {"id": hub.create(hub.location(data), data.get("worktree")).dir.name}
+        if parts == ["api", "projects", "update"]:
+            project_id = str(data.get("id") or data.get("slug") or data.get("project_id") or "")
+            try:
+                record = projects.update(project_id, name=data.get("name"),
+                                         instructions=data.get("instructions"))
+            except projects.ProjectError as exc:
+                raise ApiError(400, str(exc)) from None
+            return {**record, "project": record}
+        if parts == ["api", "projects", "thread"]:
+            project_id = str(data.get("id") or data.get("slug") or data.get("project_id") or "")
+            if projects.get(project_id) is None:
+                raise ApiError(404, "No such project.")
+            c = hub.create(None, data.get("worktree"), project_id=project_id)
+            return {"id": c.dir.name, "project_id": project_id}
+        if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] in ("thread", "threads"):
+            if projects.get(parts[2]) is None:
+                raise ApiError(404, "No such project.")
+            c = hub.create(None, data.get("worktree"), project_id=parts[2])
+            return {"id": c.dir.name, "project_id": parts[2]}
+        if len(parts) == 3 and parts[:2] == ["api", "projects"]:
+            if projects.get(parts[2]) is None:
+                raise ApiError(404, "No such project.")
+            try:
+                record = projects.update(parts[2], name=data.get("name"),
+                                         instructions=data.get("instructions"))
+            except projects.ProjectError as exc:
+                raise ApiError(400, str(exc)) from None
+            return {**record, "project": record}
         if parts == ["api", "projects"]:
+            action = data.get("action")
+            if action == "update":
+                project_id = str(data.get("id") or data.get("slug") or data.get("project_id") or "")
+                try:
+                    record = projects.update(project_id, name=data.get("name"),
+                                             instructions=data.get("instructions"))
+                except projects.ProjectError as exc:
+                    raise ApiError(400, str(exc)) from None
+                return {**record, "project": record}
+            if action == "thread":
+                project_id = str(data.get("id") or data.get("slug") or data.get("project_id") or "")
+                if projects.get(project_id) is None:
+                    raise ApiError(404, "No such project.")
+                c = hub.create(None, data.get("worktree"), project_id=project_id)
+                return {"id": c.dir.name, "project_id": project_id}
+            if data.get("remove"):
+                return {"path": hub.list_project(data.get("path"), False)}
+            if action == "create" or (data.get("name") is not None and data.get("path") is not None):
+                try:
+                    record = projects.create(str(data.get("name") or ""), data.get("path"),
+                                             slug=data.get("slug"), instructions=data.get("instructions"))
+                except (projects.ProjectError, OSError) as exc:
+                    raise ApiError(400, str(exc)) from None
+                return {**record, "project": record}
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")

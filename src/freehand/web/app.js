@@ -121,7 +121,12 @@ const GONE = "Freehand's server cannot be reached. Is `freehand web` still runni
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
-const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
+const locationBody = () => {
+  if (view.cwd === null) return { project: null };
+  const body = { cwd: view.cwd };
+  if (view.overview?.project_id) body.project_id = view.overview.project_id;
+  return body;
+};
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
     : `cwd=${encodeURIComponent(view.cwd)}`}`;
@@ -2720,18 +2725,28 @@ function projectHead(p, open) {
     button.addEventListener("click", (event) => { event.stopPropagation(); action(button); });
     tools.append(button);
   };
-  tool("more", "Project menu", (button) => popMenu(button, [
-    ...(p.missing ? [] : [["New conversation here", () => openFolder(p.path)]]),
+  const projectId = p.project_id || p.slug || null;
+  const menu = [
+    ...(p.missing ? [] : projectId ? [["New thread", () => newThread(p)],
+      ["New conversation here", () => openFolder(p.path)]] : [["New conversation here", () => openFolder(p.path)]]),
+    ...(projectId ? [["Edit project instructions", () => editProjectInstructions(p)],
+      `Memory scope: ${p.scope || `project:${projectId}`}`] : []),
     ["Copy its path", () => copy(p.path, "path copied")],
     ...(p.archived ? [[`Archived sessions (${p.archived})…`, () => showArchived(p)]] : []),
     "-", ["Remove from the sidebar", () => removeProject(p)],
-  ]));
+  ];
+  tool("more", "Project menu", (button) => popMenu(button, menu));
   tools.querySelector("button").dataset.menu = `project:${p.path}`;
-  if (!p.missing) tool("plus", `New conversation in ${p.name}`, () => openFolder(p.path));
+  if (!p.missing) tool("plus", projectId ? `New thread in ${p.name}` : `New conversation in ${p.name}`,
+    () => projectId ? newThread(p) : openFolder(p.path));
   // a closed folder for a folded project, an open one for a project whose conversations show
   const mark = icon(open ? "folderOpen" : "folder");
   mark.classList.add("fold-mark");
   head.append(mark, el("span", "name", p.name), tools);
+  if (projectId) {
+    head.dataset.scope = p.scope || `project:${projectId}`;
+    head.title = `${short(p.path)} · ${head.dataset.scope}`;
+  }
   // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
   // its rows, which say so, are out of sight
   if (!open) {
@@ -5625,12 +5640,54 @@ const newConversation = () => {
   drawSideButtons();
   return openFolder(null);
 };
+const newThread = guard(async (p) => {
+  const projectId = p.project_id || p.slug;
+  if (!projectId) return openFolder(p.path);
+  await openFolder(p.path);
+  const id = await createSession();
+  if (id) await openSession(id);
+});
+const editProjectInstructions = guard(async (p) => {
+  const projectId = p.project_id || p.slug;
+  if (!projectId) return;
+  const data = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+  const instructions = await openDialog((box, done) => {
+    const form = el("form");
+    const area = el("textarea");
+    area.rows = 16;
+    area.value = data.instructions || "";
+    area.spellcheck = false;
+    const cancel = el("button", "btn", "Cancel"), save = el("button", "btn ink", "Save");
+    cancel.type = "button";
+    cancel.addEventListener("click", () => done(null));
+    const buttons = el("div", "row");
+    buttons.append(cancel, save);
+    form.append(el("h2", "", "Project instructions"),
+      el("p", "", "Shared by every thread of this project; stored outside the repository."), area, buttons);
+    form.addEventListener("submit", (event) => { event.preventDefault(); done(area.value); });
+    box.append(form);
+    setTimeout(() => area.focus());
+  });
+  if (instructions === null) return;
+  await api("/api/projects/update", { id: projectId, instructions });
+  toast("Project instructions saved");
+});
 const addProject = guard(async (folder) => {
   const picked = folder || (desktop ? await desktop.pickFolder()
     : await askText("Add a project", "A folder on this machine to work in, as a path.", view.cwd || "",
                     { action: "Add" }));
   if (!picked) return;
-  await openFolder((await api("/api/projects", { path: picked })).path);
+  const name = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "Project";
+  let result;
+  try {
+    result = await api("/api/projects", { name, path: picked });
+  } catch (err) {
+    // A path added before Projects existed can already be a project: bring it back to the sidebar.
+    if (!String(err.message || "").includes("already a project")) throw err;
+    await api("/api/projects", { path: picked });
+    result = { path: picked };
+  }
+  await openFolder(result.path);
 });
 const removeProject = guard(async (p) => {
   await api("/api/projects", { path: p.path, remove: true });
