@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import dashboard, export, hooks, inputs, session, ui
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -304,7 +304,7 @@ class Controller:
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "handoff": cfg.get("handoff"),
-                "memory": cfg.get("memory"),
+                "handoff_at": dashboard.handoff_at(cfg), "memory": cfg.get("memory"),
                 "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
@@ -464,6 +464,10 @@ class Controller:
         elif kind in ("handoff", "handoff_failed"):
             self.emit({"type": "handoff", "note": ui.handoff_note(data), "state": self.state(),
                        "history": history(self.dir)})
+        elif kind == "memory_remember":                  # a pass that saved nothing is not news to the person
+            if int(data.get("writes") or 0) > 0:
+                self.emit({"type": "memory_remember", "writes": int(data["writes"]),
+                           "reason": str(data.get("reason") or "")})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":

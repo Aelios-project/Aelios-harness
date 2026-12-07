@@ -36,10 +36,10 @@ from typing import Any
 
 _sys = sys  # tests replace module-level sys to emulate another platform; lifecycle code keeps the real one
 
-from freehand import __version__, connections, export, mcp, modelicons, projects, session, ui, usercommands, workbench
+from freehand import __version__, connections, dashboard, export, mcp, modelicons, projects, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, media, providers
 from freehand.runtime.agent import plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -929,6 +929,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(413, "PDF is too large.")
             self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
+        elif len(parts) == 3 and parts[:2] == ["api", "media"]:      # a picture taken in, for the overview
+            try:
+                data, kind = dashboard.picture(parts[2])
+            except media.MediaError:
+                raise ApiError(404, "No such picture.") from None
+            if kind not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+                raise ApiError(415, "Not a picture.")
+            self.reply(200, data, kind, {"Cache-Control": "private, max-age=86400",
+                                         "Content-Security-Policy": "sandbox; default-src 'none'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
