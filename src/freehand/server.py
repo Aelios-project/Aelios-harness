@@ -1072,6 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "Message mode must be steer or queue.")
                 return {"result": c.send(hub.expand(c, str(data.get("text") or "")),
                                          images[:IMAGES_MAX], mode=mode)}
+            if action == "handoff":
+                return c.handoff()
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

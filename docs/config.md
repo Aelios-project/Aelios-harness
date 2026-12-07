@@ -181,9 +181,11 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 ### Optional context compaction
 
-Context remains model-managed by default: Freehand does not summarize or remove history automatically.
-To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
-object to `~/.freehand/config.json` for new sessions:
+For normal CLI, TUI and web sessions created by Aelios Harness, handoff letters are the default automatic safety
+net. The legacy rolling-summary mechanism described in this section is used when `handoff.enabled` is `false`.
+
+To opt into rolling automatic summaries in that mode, use **Settings → Context** in the browser or desktop app, or
+add this object to `~/.freehand/config.json` for new sessions:
 
 ```json
 {
@@ -251,6 +253,51 @@ The Context settings page can save only new-session defaults, or apply to the cu
 Changes to a running session take effect after its current turn. Terminal users can edit the defaults file for
 new sessions, or the existing session's `config.json` while it is idle; the next turn reloads it. No main prompt,
 tool description, or status-line format is changed by this setting.
+
+### Handoff letters
+
+New CLI, TUI and web sessions have handoff letters enabled by default. Runtime-only and benchmark configurations
+keep them disabled unless configured. A handoff request reuses the exact live system prompt, tools, model and full
+transcript prefix, then appends one instruction. The same model writes a first-person letter to its next self using
+these sections: `当前目标与硬性约束`, `已确认的事实与踩坑`, `已完成改动（精确文件路径、关键符号、验证结果）`,
+`此刻现场状态（刚才做到哪一步、当前阻塞点）`, and `未完成与下一步`.
+
+```json
+{
+  "handoff": {
+    "enabled": true,
+    "threshold_ratio": 0.78,
+    "threshold_tokens": null,
+    "keep_recent_tokens": 16384,
+    "model_overrides": {
+      "anthropic/claude-opus-5-5": {
+        "threshold_ratio": 0.75,
+        "keep_recent_tokens": 20000
+      }
+    }
+  }
+}
+```
+
+| Key inside `handoff` | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` for new sessions, `false` in bare runtime | automatic handoff safety net; manual `/handoff` remains explicit |
+| `threshold_ratio` | `0.78` | fraction of the known model context window at which a handoff is due |
+| `threshold_tokens` | `null` | optional absolute threshold; the smaller effective threshold wins |
+| `keep_recent_tokens` | `16384` | approximate original token budget, retained only at complete turn boundaries |
+| `model_overrides` | `{}` | per `provider/model` threshold and retention overrides |
+
+The check runs before the first main model call of a turn. Without a known context window, set `threshold_tokens`.
+A context-overflow error can trigger one handoff and one bounded retry. The newest complete user/assistant exchange
+is always retained even when it exceeds the budget, and tool calls stay with their results. Earlier messages and an
+earlier handoff letter are folded into the new letter.
+
+`/handoff` and its alias `/compact` work in the TUI and web interfaces. They are commands, not model messages. The
+model's auxiliary prompt and reply never enter `transcript.json`. Success archives the old transcript under
+`log/outputs/`, writes a readable letter under `handoffs/`, and keeps the recent native turns unchanged. Empty,
+refused, tool-calling, incomplete, failed, or cancelled generation leaves the transcript unchanged and records a
+visible handoff event. When `handoff.enabled` is `false`, automatic legacy compaction remains available as described
+above.
 
 ### Credentials
 

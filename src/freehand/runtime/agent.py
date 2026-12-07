@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import getpass
 import hashlib
@@ -54,6 +55,8 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import handoff as _handoff
+    from . import sidechain as _sidechain
     from . import jobs as _jobs
     from . import progress as _progress
     from . import shellenv as _shellenv
@@ -64,6 +67,8 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import handoff as _handoff  # noqa: E402
+    import sidechain as _sidechain  # noqa: E402
     import jobs as _jobs  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -214,6 +219,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
     "compaction": dict(_compaction.DEFAULTS),
+    "handoff": dict(_handoff.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
     "harness_tools": False,
@@ -838,6 +844,8 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
+        self._sidechain_active = False
+        self._sidechain_purpose: str | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
@@ -922,7 +930,7 @@ class Agent:
         with self._inbox_lock:
             self._inbox.append((text, list(images or [])))
             # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(parts for _, parts in self._inbox) else None
+            steer = self._steer if not self._sidechain_active and not any(parts for _, parts in self._inbox) else None
         if steer is not None:
             steer(text)
 
@@ -966,7 +974,7 @@ class Agent:
 
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
-        if self._compacting:
+        if self._compacting or self._sidechain_active:
             return
         if kind == "response.reasoning_summary_text.delta":
             self._summary += str(data.get("delta") or "")
@@ -1006,6 +1014,7 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
+            _handoff.validate(data.get("handoff"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
@@ -1480,8 +1489,10 @@ class Agent:
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        purpose = "compaction" if self._compacting else (
+            self._sidechain_purpose if self._sidechain_active else None)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **({"purpose": "compaction"} if self._compacting else {}),
+                     **({"purpose": purpose} if purpose else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
@@ -1583,6 +1594,114 @@ class Agent:
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
                               reason="overflow" if force else "threshold")
         return True
+
+    # ---- handoff --------------------------------------------------------------------------------------------------- #
+    def handoff_event(self, kind: str, **fields: Any) -> None:
+        self.journal(kind, **fields)
+        self.observe(kind, **fields)
+
+    def handoff(self, manual: bool = True) -> bool:
+        """Write a same-model handoff letter, as an explicit command or an automatic safety net."""
+        with self._session_lock():
+            self.reset_cancel()
+            self.sync()
+            self.load_transcript_if_edited(when="between turns")
+            return self._handoff(manual=manual, reason="manual" if manual else "threshold")
+
+    def _handoff(self, *, manual: bool, reason: str) -> bool:
+        opts = _handoff.settings(self.cfg)
+        if not manual and not opts["enabled"]:
+            return False
+        before = _compaction.context_tokens(self)
+        limit = _handoff.threshold(self.cfg, opts)
+        if not manual and reason == "threshold" and (limit is None or before <= limit):
+            return False
+        prepared = _handoff.prepare(self.items, int(opts["keep_recent_tokens"]))
+        if prepared is None:
+            if manual:
+                self.handoff_event("handoff_failed", reason=reason,
+                                   error="there is no complete earlier turn to hand off")
+            return False
+
+        self._check_cancel()
+        original = self.items
+        original_sha = self.transcript_sha
+        last_context = self.meta.get("last_context_tokens", 0)
+        previous_context_est = self.context_est
+        new_context_est = previous_context_est
+        self.handoff_event("handoff_start", tokens_before=before, reason=reason)
+        succeeded = False
+        artifacts: list[Path] = []
+        try:
+            result = _sidechain.run(
+                self,
+                _handoff.instruction(),
+                tools=self.tools,
+                allowed_tools=(),
+                purpose="handoff",
+            )
+            if not result.ok:
+                raise ValueError(result.error or "the handoff letter was not generated")
+            letter = result.text.strip()
+            if not _handoff.required_sections(letter):
+                raise ValueError("the handoff letter did not contain all five required sections")
+            replacement = [
+                self.provider.user([{"type": "input_text",
+                                     "text": _handoff.PREFIX + letter + _handoff.SUFFIX}]),
+                *copy.deepcopy(prepared["kept"]),
+            ]
+            self._check_cancel()
+            # An edit made while the model was writing wins over this replacement.
+            self.load_transcript_if_edited()
+            if self.transcript_sha != original_sha:
+                raise ValueError("the transcript changed while writing the handoff; kept the edit")
+
+            created = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            archive = self.out_dir / f"handoff-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
+            handoff_dir = self.h / "handoffs"
+            handoff_dir.mkdir(parents=True, exist_ok=True)
+            letter_path = handoff_dir / f"handoff-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.md"
+            artifacts = [archive, letter_path]
+            write_json(archive, {"items": original})
+            letter_path.write_text(
+                f"# Handoff letter\n\nCreated: {created}\nReason: {reason}\n\n{letter}\n", encoding="utf-8")
+
+            self.trace.edit(self.meta["turn"], "handoff", original, replacement)
+            self.items = replacement
+            self.request_ends = []
+            self.meta.pop("compaction_usage", None)
+            new_context_est = _compaction.context_tokens(self)
+            self.context_est = new_context_est
+            self.edited_pending = True
+            self.save_transcript()
+            artifacts = []
+            self.handoff_event(
+                "handoff", tokens_before=before, estimated_tokens_after=new_context_est,
+                old_items=len(original), new_items=len(replacement), archive=str(archive),
+                letter=str(letter_path), reason=reason)
+            succeeded = True
+            return True
+        except Cancelled:
+            for path in artifacts:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            self.handoff_event("handoff_failed", reason=reason, error="cancelled")
+            raise
+        except (ModelError, _auth.NeedLogin, ValueError, OSError, RuntimeError) as exc:
+            for path in artifacts:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
+            self.handoff_event("handoff_failed", reason=reason, error=error)
+            return False
+        finally:
+            self.meta["last_context_tokens"] = last_context
+            self.context_est = new_context_est if succeeded else previous_context_est
+            self.save_meta()
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
     def out_path(self, k: int) -> Path:
@@ -1994,6 +2113,7 @@ class Agent:
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
+        handoff_first = True
         if not self._media_active:
             self._begin_media_turn(len(self.items))
             self._prepare_current_user_item()
@@ -2012,8 +2132,14 @@ class Agent:
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
+            handoff_enabled = _handoff.settings(self.cfg)["enabled"]
             if not overflow_compacted:
-                self.compact_context()
+                if handoff_enabled:
+                    if handoff_first:
+                        self._handoff(manual=False, reason="threshold")
+                else:
+                    self.compact_context()
+            handoff_first = False
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             if progress is not None:
@@ -2030,8 +2156,12 @@ class Agent:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
-                if _compaction.settings(self.cfg)["enabled"] and _compaction.overflow(exc):
-                    if not overflow_compacted and self.compact_context(force=True):
+                if _compaction.overflow(exc) and (handoff_enabled or _compaction.settings(self.cfg)["enabled"]):
+                    if handoff_enabled:
+                        recovered = not overflow_compacted and self._handoff(manual=False, reason="overflow")
+                    else:
+                        recovered = not overflow_compacted and self.compact_context(force=True)
+                    if recovered:
                         overflow_compacted = True
                         continue
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""

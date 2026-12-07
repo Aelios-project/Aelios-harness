@@ -59,7 +59,7 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
                 else {"kind": "tool", "text": str(event.get("name") or ""), **label})
     if kind == "retry":
         return {"kind": "retrying", **label}
-    if kind == "compaction_start":
+    if kind in ("compaction_start", "handoff_start"):
         return {"kind": "compacting", **label}
     if kind in ("turn_end", "idle", "interrupt"):
         return None
@@ -122,6 +122,8 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append(edit_event({key: e.get(key) for key in keys}, bool(e.get("you"))))
         elif k in ("compaction", "compaction_failed"):
             out.append({"type": "compaction", "note": ui.compaction_note(e)})
+        elif k in ("handoff", "handoff_failed"):
+            out.append({"type": "handoff", "note": ui.handoff_note(e)})
         elif k == "interrupt":
             if out and out[-1]["type"] == "assistant":
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
@@ -298,7 +300,8 @@ class Controller:
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
+                "compaction": cfg.get("compaction"), "handoff": cfg.get("handoff"),
+                "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses",
                 "account": self.account(),
@@ -447,6 +450,11 @@ class Controller:
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+        elif kind == "handoff_start":
+            self.emit({"type": kind})
+        elif kind in ("handoff", "handoff_failed"):
+            self.emit({"type": "handoff", "note": ui.handoff_note(data), "state": self.state(),
+                       "history": history(self.dir)})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -508,6 +516,32 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def handoff(self) -> dict[str, Any]:
+        """Write a handoff letter as a command, with the same busy and cross-process locking as a turn."""
+        with self.lock:
+            if self.busy:
+                raise ControlError("Wait for the current turn to finish before handing off.")
+            if self.locked_elsewhere():
+                raise ControlError("The model is working on this session in another Freehand window or terminal.")
+            self.busy = True
+            self.stopping = False
+        cancelled = False
+        try:
+            self.agent.reset_cancel()
+            ok = self.agent.handoff(manual=True)
+        except SessionBusy as exc:
+            raise ControlError(str(exc)) from None
+        except Cancelled:
+            ok, cancelled = False, True
+        finally:
+            with self.lock:
+                self.busy = False
+                self.stopping = False
+                self.mine()
+            self.invalidate_suggestion()
+            self.emit({"type": "idle", "state": self.state()})
+        return {"result": ok, "cancelled": cancelled, "state": self.state(), "history": history(self.dir)}
+
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
@@ -1063,6 +1097,12 @@ class Controller:
                 raise ControlError(f"{key} must be true or false.")
         elif key == "compaction":
             from freehand.runtime.compaction import validate
+            try:
+                value = validate(value)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+        elif key == "handoff":
+            from freehand.runtime.handoff import validate
             try:
                 value = validate(value)
             except ValueError as exc:

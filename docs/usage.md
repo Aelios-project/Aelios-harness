@@ -93,6 +93,7 @@ sharing.
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
+| `/handoff` (or `/compact`) | write a same-model handoff letter and keep recent complete turns |
 | `/skills` | the skills this folder's sessions are told about |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
@@ -362,11 +363,19 @@ first finishing what it was doing. A response that ends in a command is not cont
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
 `true` turns it on for a gateway that supports it; headless runs never use it.
 
-### Optional fixed-threshold context compaction
+### Handoff letters and optional fixed-threshold context compaction
 
-By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,
-open **Settings → Context** in the browser or desktop app: turn on **Summarize automatically**, set where it
-starts (a token threshold), and choose how much recent context to keep. Save for new conversations, or for the current conversation and
+New CLI, TUI and web sessions use same-model handoff letters by default at 78% of the context window. `/handoff` or
+`/compact` writes one immediately; recent complete turns stay verbatim, older turns are represented by the letter,
+and a plaintext copy is saved in the session's `handoffs/` directory. See
+[configuration](config.md#handoff-letters) for thresholds, per-model overrides and failure behavior.
+
+### Legacy rolling summaries
+
+When `handoff.enabled` is `false`, the model decides what to keep by editing its own transcript unless the optional
+rolling summaries below are enabled. To enable automatic rolling summaries, open **Settings → Context** in the
+browser or desktop app: turn on **Summarize automatically**, set where it starts (a token threshold), and choose how
+much recent context to keep. Save for new conversations, or for the current conversation and
 new defaults. A running turn finishes before the setting changes. Turning it off restores model-managed behavior
 for future requests; existing summaries remain. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.

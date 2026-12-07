@@ -52,6 +52,8 @@ COMMAND_GROUPS = [
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
         "/context": "open the model's editable transcript in $EDITOR",
+        "/handoff": "write a handoff letter and keep recent complete turns",
+        "/compact": "alias for /handoff",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
     }),
@@ -117,6 +119,14 @@ def compaction_note(data: dict[str, Any]) -> str:
         return "Context compaction skipped: " + str(data["error"])
     return (f"Context compacted: {int(data.get('tokens_before') or 0):,} → "
             f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; original transcript archived")
+
+
+def handoff_note(data: dict[str, Any]) -> str:
+    if data.get("error"):
+        return "Handoff skipped: " + str(data["error"])
+    where = f"; letter saved to {data['letter']}" if data.get("letter") else ""
+    return (f"Handoff letter written: {int(data.get('tokens_before') or 0):,} → "
+            f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; recent complete turns kept{where}")
 
 
 def past_tense(title: str) -> str:
@@ -803,6 +813,11 @@ class Renderer:
         elif kind in ("compaction", "compaction_failed"):
             self.notice(compaction_note(data), "warn" if data.get("error") else "dim")
             self.spinner.start("thinking")
+        elif kind == "handoff_start":
+            self.spinner.start("writing handoff letter")
+        elif kind in ("handoff", "handoff_failed"):
+            self.notice(handoff_note(data), "warn" if data.get("error") else "dim")
+            self.spinner.start("thinking")
         elif kind == "transcript_edit":
             self.images_viewed(data) if data.get("viewed") else self.context_edit(data)
         elif kind == "delivered":
@@ -1140,6 +1155,8 @@ class Renderer:
             self.images_viewed(data) if data["viewed"] else self.context_edit(data)
         elif k in ("compaction", "compaction_failed"):
             self.notice(compaction_note(entry), "warn" if entry.get("error") else "dim")
+        elif k in ("handoff", "handoff_failed"):
+            self.notice(handoff_note(entry), "warn" if entry.get("error") else "dim")
         elif k == "interrupt":
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
@@ -1263,7 +1280,8 @@ class Interactive:
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
             self._said += (data.get("data") or {}).get("delta", "")
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
+                      "handoff_start", "handoff", "handoff_failed"):
             self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
@@ -2334,6 +2352,8 @@ class Interactive:
                 self.say("The context is unchanged.", "dim")
             else:
                 self.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
+        elif cmd in ("/handoff", "/compact"):
+            self.handoff()
         elif cmd == "/skills":
             found = session.skills(self.cwd, self.agent.cfg.get("project_instructions", True) is not False)
             grid = Table.grid(padding=(0, 2))
@@ -2382,6 +2402,20 @@ class Interactive:
         elif cmd == "/copy":
             self.copy(arg)
         return None
+
+    def handoff(self) -> None:
+        """Run /handoff (or /compact) without sending the command to the model."""
+        self.agent.reset_cancel()
+        try:
+            done, ok = self.wait("Writing a handoff letter", lambda: self.agent.handoff(manual=True))
+        except Cancelled:
+            self.say("Handoff cancelled; the conversation is unchanged.", "warn")
+            return
+        if not done:
+            self.agent.cancel()
+            self.say("Handoff stopped; the conversation is unchanged.", "warn")
+        elif not ok:
+            self.say("Handoff did not change the conversation.", "dim")
 
     def permissions(self) -> dict[str, Any]:
         """The boundary this session runs in, for a session that takes its place (/new, a new sign-in)."""
@@ -2981,7 +3015,8 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
+                      "handoff_start", "handoff", "handoff_failed"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:

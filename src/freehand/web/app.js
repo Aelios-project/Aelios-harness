@@ -1654,6 +1654,18 @@ function showEvent(ev) {
       add(el("div", "note", ev.note));
       if (ev.state) setState(ev.state);
       break;
+    case "handoff_start":
+      closeBlocks();
+      endGroup();
+      add(el("div", "note", "Writing a handoff letter…"));
+      break;
+    case "handoff":
+      closeBlocks();
+      endGroup();
+      if (ev.history) drawHistory(ev.history, atWork(ev.state));
+      else if (ev.note) add(el("div", "note", ev.note));
+      if (ev.state) setState(ev.state);
+      break;
     case "context_edit": {
       closeBlocks();
       endGroup();
@@ -3935,6 +3947,8 @@ const COMMANDS = [
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
   ["/context", "look inside the model's context", () => showContext()],
+  ["/handoff", "write a handoff letter and keep recent complete turns", () => handoff()],
+  ["/compact", "alias for /handoff", () => handoff()],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
@@ -3951,6 +3965,19 @@ const COMMANDS = [
   ["/settings", "theme, notifications and the rest", () => openSettings("defaults")],
   ["/help", "keys and commands", () => help()],
 ];
+
+async function handoff() {
+  if (!view.session) { toast("there is no session yet"); return; }
+  if (atWork(view.state)) { toast("wait for the current turn to finish"); return; }
+  try {
+    const done = await api(at("handoff"), {});
+    if (done.state) setState(done.state);
+    if (done.history) drawHistory(done.history, atWork(done.state));
+    if (!done.result && !done.cancelled) notice("Handoff did not change the conversation.");
+  } catch (err) {
+    notice(err.message);
+  }
+}
 
 // "ran", "unknown" (said so, the text stays in the input), or "message": a command that is a message (the server
 // puts in its text), or a path such as /usr/local/bin, sent as it is.

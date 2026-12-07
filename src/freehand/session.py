@@ -21,7 +21,7 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, handoff, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -42,7 +42,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
                     "shown to them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
-                 "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
+                 "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
                  "next_question",
                  "context_window", "max_output_tokens", "model_options")
 RETRY_BUDGET_S = None
@@ -144,6 +144,7 @@ def read_settings() -> dict[str, Any]:
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
+        handoff.validate(data.get("handoff"))
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -427,6 +428,12 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config.update(model_changes(config, model))
     config.update(overrides or {})
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
+    # Actual CLI/TUI/web sessions use handoff letters by default.  The runtime's bare config stays opt-in for
+    # benchmark containers and legacy callers.  A user's explicit false is preserved.
+    saved_handoff = config.get("handoff")
+    saved_handoff = saved_handoff if isinstance(saved_handoff, dict) else {}
+    config["handoff"] = {**handoff.DEFAULTS, **saved_handoff,
+                         "enabled": saved_handoff.get("enabled", True)}
     return config
 
 

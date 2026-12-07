@@ -144,6 +144,9 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
         elif kind in ("compaction", "compaction_failed"):
             yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+        elif kind in ("handoff", "handoff_failed"):
+            yield {"kind": kind, **{k: ev.get(k) for k in
+                                    ("tokens_before", "estimated_tokens_after", "error", "archive", "letter", "reason")}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":
@@ -341,6 +344,9 @@ def export_html(d: Path) -> str:
         elif k in ("compaction", "compaction_failed"):
             from freehand.ui import compaction_note
             out.append(f'<div class="note">{html.escape(compaction_note(e))}</div>')
+        elif k in ("handoff", "handoff_failed"):
+            from freehand.ui import handoff_note
+            out.append(f'<div class="note">{html.escape(handoff_note(e))}</div>')
         elif k == "interrupt":
             out.append('<div class="note">Interrupted</div>')
         elif k == "refusal":
