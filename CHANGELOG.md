@@ -9,7 +9,8 @@ All notable changes to Freehand are recorded here. The format follows
 ### Added
 - README translations in Japanese, Korean, French and Spanish, next to the existing Simplified Chinese one. The English
   README remains the reference.
-- PyPI package `freehand-ai` installation instructions and badge in the READMEs.
+- Aelios Harness derives from FreeHand under AGPL-3.0-only, with the full license in `LICENSE-AGPL.md` and the
+  original MIT license preserved in `LICENSE`.
 
 ### Fixed
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before

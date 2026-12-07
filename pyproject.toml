@@ -9,8 +9,8 @@ name = "freehand-ai"
 dynamic = ["version"]
 description = "An agent harness that leaves the decisions to the model, including what stays in its context."
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "LICENSE-AGPL.md", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Microsoft Corporation" }]
 keywords = ["agent", "coding-agent", "llm", "cli", "chatgpt", "openai", "anthropic", "claude"]
 classifiers = [
