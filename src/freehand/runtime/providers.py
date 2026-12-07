@@ -275,7 +275,7 @@ class Responses:
             url = _attachment_url(image)
             if url:
                 content = [{"type": "input_text", "text": output},
-                           {"type": "input_image", "image_url": url, "detail": "auto"}]
+                           {"type": "input_image", "image_url": url}]
                 return {"type": "function_call_output", "call_id": call_id, "output": content}
         return {"type": "function_call_output", "call_id": call_id, "output": output}
 
@@ -953,7 +953,8 @@ class Chat:
                 raw = raw.get("image_url")
             if isinstance(raw, str) and raw:
                 url = {"url": raw}
-                if detail in ("auto", "low", "high"):
+                # "auto" is the API default, so a Responses input_image leaves it out (exact upstream NATIVE).
+                if detail in ("low", "high") or (detail == "auto" and kind != "input_image"):
                     url["detail"] = detail
                 return {"type": "image_url", "image_url": url, **cache}
             return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.", **cache}
