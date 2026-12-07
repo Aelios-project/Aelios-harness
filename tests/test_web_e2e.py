@@ -1044,46 +1044,9 @@ def test_web_e2e_two_tabs_on_one_session_stay_in_step(tmp_path, isolated_home, c
         srv.close()
 
 
-def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated_home, chrome_page):
-    # A dark theme chosen in Settings, on a light system: the animation is on the page's dark background, the name in
-    # the light ink of the logo for a dark page, from its first frame.
-    srv = FakeResponses([])
-    httpd = _serve_page(tmp_path, srv, chrome_page)
-    try:
-        session.save_setting("web_theme", "dark")
-        chrome_page.call("Emulation.setEmulatedMedia", {"features": [
-            {"name": "prefers-color-scheme", "value": "light"},
-            {"name": "prefers-reduced-motion", "value": "no-preference"}]})
-        chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": "Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => false})"})
-        chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")
-        chrome_page.wait_for("!window.__beforeReload && Boolean(document.querySelector('#splash svg .word path'))")
-        assert chrome_page.eval("document.documentElement.dataset.theme") == "dark"
-        splash = "getComputedStyle(document.getElementById('splash')).backgroundColor"
-        assert chrome_page.eval(splash) == "rgb(15, 15, 17)"
-        word = "document.querySelector('#splash .word path').getAttribute('fill')"
-        assert chrome_page.eval(word) == "rgb(245,245,242)"
-        chrome_page.wait_for("!document.getElementById('splash')", timeout=10)
-        # A page that came without the theme on it (an older service, a page kept from before): the theme the app then
-        # puts on turns the name to its ink with the background, never dark ink on a dark background.
-        session.save_setting("web_theme", "system")
-        chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")
-        chrome_page.wait_for("!window.__beforeReload && Boolean(document.querySelector('#splash svg .word path'))")
-        chrome_page.wait_for(f"typeof view !== 'undefined' && view.overview && {word} === 'rgb(11,11,12)'")
-        chrome_page.eval("applyTheme('dark')")                 # as the settings, read once the page is up, say
-        chrome_page.wait_for(f"{word} === 'rgb(245,245,242)'")
-        assert chrome_page.eval(splash) == "rgb(15, 15, 17)"
-        chrome_page.wait_for("!document.getElementById('splash')", timeout=10)
-        assert not chrome_page.exceptions
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        srv.close()
-
-
-def test_web_e2e_the_opening_animation_ends_as_the_sidebar_logo_and_plays_once_per_tab(
-        tmp_path, isolated_home, chrome_page):
-    # Under automation the page opens straight away; a person sees the logo written once, landing on the sidebar's.
+def test_web_e2e_the_aelios_brand_opens_without_the_freehand_film(tmp_path, isolated_home, chrome_page):
+    # The opening film writes Freehand's logo and lands it on the sidebar's; under the Aelios brand the sidebar shows
+    # the Aelios mark instead, so even a person (not automation) goes straight to the app.
     srv = FakeResponses([])
     httpd = _serve_page(tmp_path, srv, chrome_page)
     try:
@@ -1091,30 +1054,14 @@ def test_web_e2e_the_opening_animation_ends_as_the_sidebar_logo_and_plays_once_p
         chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
             "source": "Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => false})"})
         chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")
-        chrome_page.wait_for("!window.__beforeReload && Boolean(document.querySelector('#splash svg .mark path'))")
-        assert chrome_page.eval("document.documentElement.classList.contains('splashing') && "
-                                "getComputedStyle(document.querySelector('#side .logo')).visibility === 'hidden'")
-        # half way through it is being written: the mark is a growing stroke, not the finished outline
-        chrome_page.wait_for("(() => { const p = document.querySelector('#splash .mark path'); "
-                             "return p && p.getAttribute('d').includes('A'); })()", timeout=5)
-        # the flight: at its last frame the logo lies exactly over the sidebar's, which then takes its place
-        chrome_page.eval("""(() => {
-          const overlay = document.getElementById('splash'), remove = overlay.remove.bind(overlay);
-          overlay.remove = () => {
-            const img = [...document.querySelectorAll('#side .logo img')].find(i => i.offsetWidth);
-            const a = overlay.querySelector('svg').getBoundingClientRect(), b = img.getBoundingClientRect();
-            window.landed = [a.left - b.left, a.top - b.top, a.width - b.width, a.height - b.height];
-            remove();
-          };
-        })()""")
-        chrome_page.wait_for("!document.getElementById('splash')", timeout=8)
-        assert all(abs(d) < 0.5 for d in chrome_page.eval("window.landed"))
-        assert chrome_page.eval("!document.documentElement.classList.contains('splashing') && "
-                                "getComputedStyle(document.querySelector('#side .logo')).visibility === 'visible'")
-        chrome_page.eval("window.__beforeReload = 1; location.reload()")
         chrome_page.wait_for("!window.__beforeReload && document.readyState === 'complete'"
                              " && Boolean(document.getElementById('app'))")
-        assert chrome_page.eval("!document.getElementById('splash')")
+        assert chrome_page.eval("!navigator.webdriver"
+                                " && document.querySelector('meta[name=brand]').content === 'aelios'")
+        assert chrome_page.eval("!document.getElementById('splash')"
+                                " && !document.documentElement.classList.contains('splashing')")
+        assert chrome_page.eval("getComputedStyle(document.querySelector('#side .logo')).visibility === 'visible'"
+                                " && document.querySelector('#side .aelios-mark').getBoundingClientRect().width > 0")
         assert not chrome_page.exceptions
     finally:
         httpd.shutdown()

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from freehand import session
+from freehand import session, ui
 from freehand.runtime import auth, handoff, memory
 from freehand.runtime import jobs as jobs_store
 from freehand.runtime import media as media_store
@@ -80,6 +80,17 @@ def handoff_row(rec: dict[str, Any], s: dict[str, Any], window: Any) -> dict[str
             "before": rec.get("tokens_before"), "after": rec.get("estimated_tokens_after"),
             "window": window if isinstance(window, int) and window > 0 else None,
             "error": str(rec.get("error") or "")[:300] if rec.get("kind") == "handoff_failed" else ""}
+
+
+def handoff_event(rec: dict[str, Any], kind: str, window: Any = None) -> dict[str, Any]:
+    """A handoff as the conversation in the page shows it: how much context it freed, and not where the letter is."""
+    failed = kind == "handoff_failed" or bool(rec.get("error"))
+    brief = {"ok": not failed, "manual": rec.get("reason") == "manual", "at": rec.get("ts"),
+             "before": rec.get("tokens_before"), "after": None if failed else rec.get("estimated_tokens_after"),
+             "error": str(rec.get("error") or "")[:300] if failed else "",
+             "window": window if isinstance(window, int) and window > 0 else None}
+    return {"type": "handoff", "note": ui.handoff_note({k: v for k, v in rec.items() if k != "letter"}),
+            "handoff": brief}
 
 
 def remember_row(rec: dict[str, Any], s: dict[str, Any]) -> dict[str, Any]:

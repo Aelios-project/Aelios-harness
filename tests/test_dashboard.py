@@ -143,3 +143,24 @@ def test_a_memory_pass_reaches_the_page_only_when_it_saved_something(client):
     controller.observe("memory_remember", {"reason": "every", "status": "completed", "writes": 0, "text": "SKIP"})
     controller.observe("memory_remember", {"reason": "idle", "status": "completed", "writes": 2, "text": "saved"})
     assert seen == [{"type": "memory_remember", "writes": 2, "reason": "idle"}]
+
+
+def test_the_conversation_shows_a_handoff_by_its_numbers_and_not_its_letter(client):
+    from freehand import control
+    sid = spoken(client)
+    folder = session.sessions_dir() / sid
+    config = json.loads((folder / "config.json").read_text())
+    (folder / "config.json").write_text(json.dumps({**config, "context_window": 200_000}))
+    letter = folder / "handoffs" / "handoff-1.md"
+    letter.parent.mkdir(parents=True)
+    letter.write_text("SECRET-LETTER-BODY\n", encoding="utf-8")
+    journal(sid, {"kind": "handoff", "tokens_before": 158_000, "estimated_tokens_after": 44_000,
+                  "reason": "threshold", "letter": str(letter), "archive": str(letter.with_suffix(".json"))},
+            {"kind": "handoff_failed", "reason": "manual", "error": "nothing to hand off"})
+    done, failed = [e for e in control.history(folder) if e["type"] == "handoff"]
+    assert isinstance(done["handoff"].pop("at"), float)
+    assert done["handoff"] == {"ok": True, "manual": False, "before": 158_000, "after": 44_000, "error": "",
+                               "window": 200_000}
+    assert failed["handoff"]["ok"] is False and failed["handoff"]["manual"] is True
+    assert failed["handoff"]["error"] == "nothing to hand off"
+    assert "handoff-1.md" not in json.dumps([done, failed]) and "SECRET" not in json.dumps([done, failed])

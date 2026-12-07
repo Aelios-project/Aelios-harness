@@ -93,6 +93,7 @@ def history(d: Path) -> list[dict[str, Any]]:
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = 0
+    window = dashboard.read_json(d / "config.json").get("context_window")     # what a handoff's share is of
     # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
     # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
     stored = iter(export.stored_images(d))
@@ -123,7 +124,7 @@ def history(d: Path) -> list[dict[str, Any]]:
         elif k in ("compaction", "compaction_failed"):
             out.append({"type": "compaction", "note": ui.compaction_note(e)})
         elif k in ("handoff", "handoff_failed"):
-            out.append({"type": "handoff", "note": ui.handoff_note(e)})
+            out.append(dashboard.handoff_event(e, k, window))
         elif k == "interrupt":
             if out and out[-1]["type"] == "assistant":
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
@@ -462,8 +463,8 @@ class Controller:
         elif kind == "handoff_start":
             self.emit({"type": kind})
         elif kind in ("handoff", "handoff_failed"):
-            self.emit({"type": "handoff", "note": ui.handoff_note(data), "state": self.state(),
-                       "history": history(self.dir)})
+            self.emit({**dashboard.handoff_event(data, kind, self.agent.cfg.get("context_window")),
+                       "state": self.state(), "history": history(self.dir)})
         elif kind == "memory_remember":                  # a pass that saved nothing is not news to the person
             if int(data.get("writes") or 0) > 0:
                 self.emit({"type": "memory_remember", "writes": int(data["writes"]),

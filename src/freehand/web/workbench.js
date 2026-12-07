@@ -2805,7 +2805,12 @@
     if (adding === "advanced") modelsView.advanced = "active";     // the default connection's full editor
     else if (adding) modelsView.adding = adding;
   };
-  window.freehandWorkbench = { open, render, feedback, editor, resetModels, selected: () => selected,
+  // a panel drawn by another script (overview.js: background jobs, pictures), opened as these are
+  const register = (key, en, zh, draw) => {
+    if (!sections.some((s) => s[0] === key)) sections.push([key, en, zh]);
+    panels[key] = draw;
+  };
+  window.freehandWorkbench = { open, render, feedback, editor, resetModels, register, selected: () => selected,
     actions: () => sections.map((s) => ({
       label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings", "设置") : tr("Side panel", "侧边面板"),
       run: () => open(s[0]),
