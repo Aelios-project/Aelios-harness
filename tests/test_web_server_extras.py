@@ -236,9 +236,13 @@ def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are
         account = client.request(f"/api/sessions/{sid}")[1]["state"]["account"]
         assert account == f"Using {srv.url}" and "signed in" not in account
         monkeypatch.setattr("freehand.ui.list_models", lambda cfg: ["fake-a", "fake-b"] if cfg.get("api_base") else [])
+        from freehand import ui
+        cfg = session.new_config(client.hub.cwd, interactive=True)
         assert client.request("/api/models") == (200, {"models": ["fake-a", "fake-b"],
-                                                       "current": session.new_config(client.hub.cwd,
-                                                                                     interactive=True)["model"]})
+                                                       "current": cfg["model"],
+                                                       "models_scope": ui.models_scope(cfg),
+                                                       "efforts": {"fake-a": list(ui.EFFORTS),
+                                                                   "fake-b": list(ui.EFFORTS)}})
     finally:
         client.close()
         srv.close()

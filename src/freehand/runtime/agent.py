@@ -80,8 +80,9 @@ except ImportError:                    # run as a script (container mode): its o
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
+image_mime = _providers.image_mime
 
-VERSION = "0.1.0"
+VERSION = "0.1.3"
 IMAGE_VIEWING_LEGACY = ("To view an image, add it as {image_part} to {transcript_path}; "
                         "you will see it on the next turn.")
 IMAGE_VIEWING_HARNESS = ("To view a local image or reopen a stored picture, call "
@@ -217,6 +218,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "prompt_cache_key": True,
     "reasoning_effort": "high",
     "reasoning_summary": None,
+    "service_tier": None,
     "progress_updates": False,
     "max_output_tokens": None,
     "parallel_tool_calls": True,
@@ -248,13 +250,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
         "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-        "auth": "auto | chatgpt | api_key | none: auto uses the ChatGPT sign-in (`freehand login`) when there is one, "
-                "otherwise the API key from api_key_env, otherwise no Authorization header",
+        "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
+                "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
+                "access token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
         "reasoning_effort": "low | medium | high: reasoning effort of every model call",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
+        "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
@@ -269,7 +273,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "image_max_bytes": "largest original image file accepted from the person's message before preprocessing; "
                           "anything sent is resized to at most 1568px and 3.75MB",
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
-        "max_turns": "the loop stops after this many turns",
+        "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
                              "cache_write (default: the input rate); null = the built-in price of the model (a gateway "
@@ -430,23 +434,6 @@ def src_hash(src: Path) -> str:
             h.update(str(p.relative_to(src)).encode())
             h.update(p.read_bytes())
     return h.hexdigest()
-
-
-def image_mime(data: bytes) -> str:
-    """Supported image MIME sniffed from the leading bytes, or "" when the payload is not one.
-
-    The extension is not evidence: a .png that is an HTML error page, a truncated download or a placeholder will be
-    rejected by the API for the whole request, and because the part stays in the transcript every later turn (and every
-    crash resume) fails the same way. Sniffing keeps a bad file a tool error the model can see and work around."""
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if data[:3] == b"\xff\xd8\xff":
-        return "image/jpeg"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return ""
 
 
 def image_part(data: bytes) -> dict[str, Any] | None:
@@ -676,6 +663,21 @@ class ModelError(Exception):
         self.code = _auth.error_code(body)
         self.retried_s = 0.0
 
+    def rejects_transcript_edit(self) -> bool:
+        if self.status == 400:
+            return True
+        if self.status == 422:
+            # Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
+            message = error_detail(self.body)
+            return bool(re.search(r"\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b", message, re.I)
+                        and re.search(r"\b(?:missing field|invalid type|unknown variant|unknown field)\b", message, re.I))
+        # A gateway can accept the HTTP request and reject its tool history inside the stream.
+        if self.status != 200 or self.code not in ("validation_error", "invalid_request_error"):
+            return False
+        message = error_detail(self.body)
+        return ("no tool call found for function call output" in message.lower()
+                or bool(UNPAIRED.search(message)))
+
 
 def image_input_error(body: str) -> bool:
     """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
@@ -803,6 +805,9 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
 
 
 class Agent:
+    # Session metadata can retain an older version after an upgrade.
+    user_agent = f"freehand/{VERSION}"
+
     def __init__(self, root: Path = H) -> None:
         self.h = root
         self.log_dir = root / "log"
@@ -1467,6 +1472,8 @@ class Agent:
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
         self.cfg.update(model=model, provider=provider, **settings)
+        if hasattr(self.provider, "close"):
+            self.provider.close()
         self.provider = _providers.get(provider)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
@@ -1625,8 +1632,12 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "api_key" or "none"."""
+        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        if self.provider.name == _providers.COPILOT:
+            return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
+        if mode == "google":
+            return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
@@ -1694,7 +1705,8 @@ class Agent:
                 return self._send_once(token, kind)
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or attempt == limit:
+                # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
+                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1750,6 +1762,8 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
+        if status == 401 and self.provider.name == _providers.COPILOT:
+            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
@@ -1805,7 +1819,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind == "chatgpt" and not refreshed:
+                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
                 if last.code in NON_RETRYABLE_CODES:
@@ -1820,7 +1834,8 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body):
+                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                        or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
                 if exc.code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
@@ -2499,6 +2514,9 @@ class Agent:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
         resumed = self.load_state()
         self.load_config()
+        previous = getattr(self, "provider", None)
+        if hasattr(previous, "close"):
+            previous.close()
         self.provider = _providers.get(self.cfg.get("provider"))
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
@@ -2617,6 +2635,8 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        # Keep session-wide turn numbers while giving each run its own loop budget.
+        start_turn = self.meta["turn"]
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
@@ -2634,7 +2654,7 @@ class Agent:
 
         while True:
             m = self.meta
-            if m["turn"] >= int(self.cfg.get("max_turns") or 10**9):
+            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return terminal("stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached")
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
@@ -2686,10 +2706,12 @@ class Agent:
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return terminal("context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)"))
-                if exc.status == 400 and (self.state_dir / "transcript.last_good.json").exists() and self.edited_pending:
-                    good = json.loads((self.state_dir / "transcript.last_good.json").read_text(encoding="utf-8"))["items"]
-                    self.items = good
-                    self.append_note(f"[harness] the API rejected your edited transcript (HTTP 400); the last accepted transcript was restored. Error: {exc.body[:1500]}")
+                last_good = self.state_dir / "transcript.last_good.json"
+                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
+                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
+                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
+                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
                     self.journal("transcript_revert", error=exc.body[:1500])
                     self.edited_pending = False
                     self.save_transcript()
@@ -2697,16 +2719,16 @@ class Agent:
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
-                if (((exc.status == 400 and re.search(r"image|vision|multimodal", exc.body, re.I))
+                if (((exc.status in (400, 422) and re.search(r"image|vision|multimodal", exc.body, re.I))
                      or (exc.status == 200 and image_input_error(exc.body)))
                         and self.provider.strip_images(self.items)):
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.
                     # strip_images already leaves the existing rejection marker in place of each image.
-                    if exc.status == 400:
-                        self.append_note("[harness] the API rejected an attached image (HTTP 400), so every "
-                                         "image attached so far was removed from your transcript. Inspect such "
-                                         "files with bash before viewing them. Error: " + exc.body[:1000])
+                    if exc.status in (400, 422):
+                        self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
+                                         "so every image attached so far was removed from your transcript. "
+                                         "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
                     self.journal("image_strip", error=exc.body[:1000])
                     self.save_transcript()
                     self.save_meta()
@@ -2725,7 +2747,8 @@ class Agent:
                         "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). "
                         f"Manage usage: {_auth.USAGE_URL}"))
                 if exc.code == "context_length_exceeded" or re.search(
-                        r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds",
+                        r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
+                        r"exceeded the model's context size",
                         exc.body, re.I):
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return terminal("context_full", (f"the context no longer fits the model's window{window} tokens "

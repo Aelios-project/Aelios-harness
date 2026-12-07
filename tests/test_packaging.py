@@ -1,16 +1,53 @@
 """Release plumbing: one version everywhere, and `freehand update` picks the tool that installed Freehand."""
 from __future__ import annotations
 
+import json
+import os
+import runpy
 import sys
 from pathlib import Path
+
+import pytest
 
 import freehand
 from freehand import cli
 from freehand.runtime import agent
 
 
-def test_the_runtime_reports_the_package_version():
+def test_runtime_and_desktop_versions_match_the_package():
     assert agent.VERSION == freehand.__version__
+    desktop = Path(__file__).resolve().parents[1] / "desktop"
+    package = json.loads((desktop / "package.json").read_text())
+    lock = json.loads((desktop / "package-lock.json").read_text())
+    assert package["version"] == freehand.__version__
+    assert lock["version"] == freehand.__version__
+    assert lock["packages"][""]["version"] == freehand.__version__
+
+
+@pytest.mark.parametrize("platform,has_bundle,overrides,expected_file", [
+    ("darwin", True, {}, "/etc/ssl/cert.pem"),
+    ("darwin", True, {"SSL_CERT_FILE": "/custom/roots.pem"}, "/custom/roots.pem"),
+    ("darwin", True, {"SSL_CERT_DIR": "/custom/roots"}, None),
+    ("darwin", False, {}, None),
+    ("linux", True, {}, None),
+])
+def test_desktop_cli_ca_bundle(monkeypatch, platform, has_bundle, overrides, expected_file):
+    entry = Path(__file__).resolve().parents[1] / "desktop" / "bundle_entry.py"
+    isfile = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda p: has_bundle if p == "/etc/ssl/cert.pem" else isfile(p))
+    monkeypatch.setattr(os, "environ", dict(overrides))
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sys, "argv", ["freehand", "models"])
+
+    def check_cli_environment():
+        assert os.environ.get("SSL_CERT_FILE") == expected_file
+        assert os.environ.get("SSL_CERT_DIR") == overrides.get("SSL_CERT_DIR")
+        return 0
+
+    monkeypatch.setattr(cli, "main", check_cli_environment)
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(entry), run_name="__main__")
+    assert exit_info.value.code == 0
 
 
 def test_update_uses_the_installer(tmp_path):

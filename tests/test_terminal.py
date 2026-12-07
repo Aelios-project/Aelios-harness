@@ -402,6 +402,80 @@ def test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it(
     drv.quit()
 
 
+def test_a_first_start_can_pick_amazon_bedrock_and_name_its_region(tmp_path, isolated_home, monkeypatch):
+    for name in ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    drv = Session(session.create(work, interactive=True), work)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.asked("Which service?")
+    drv.send("amazon bedrock\r")
+    drv.asked("Amazon Bedrock region")
+    drv.send("\x15eu-central-1\r")                                 # in place of the us-east-1 offered
+    drv.asked("Amazon Bedrock API key")
+    drv.send("bedrock-key-never-shown\r")
+    drv.back()
+    assert providers.api_key("AWS_BEARER_TOKEN_BEDROCK") == "bedrock-key-never-shown"
+    cfg = drv.app.agent.cfg
+    assert cfg["provider"] == "anthropic" and cfg["model"] == "global.anthropic.claude-opus-5-5"
+    assert cfg["api_base"] == "https://bedrock-runtime.eu-central-1.amazonaws.com/anthropic"
+    assert "bedrock-key-never-shown" not in drv.out
+    drv.quit()
+
+
+def test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deployment(tmp_path, isolated_home,
+                                                                                 monkeypatch):
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    drv = Session(session.create(work, interactive=True), work)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.asked("Which service?")
+    drv.send("azure openai\r")
+    drv.asked("Azure OpenAI resource")
+    drv.send("contoso-ai\r")
+    drv.asked("Azure OpenAI deployment name")
+    drv.send("\x15prod-gpt\r")                                     # in place of the model offered
+    drv.asked("Azure OpenAI API key")
+    drv.send("azure-key-never-shown\r")
+    drv.back()
+    assert providers.api_key("AZURE_OPENAI_API_KEY") == "azure-key-never-shown"
+    cfg = drv.app.agent.cfg
+    assert cfg["provider"] == "openai-responses" and cfg["model"] == "prod-gpt"
+    assert cfg["api_base"] == "https://contoso-ai.openai.azure.com/openai/v1"
+    assert "azure-key-never-shown" not in drv.out
+    drv.quit()
+
+
+def test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for(tmp_path, isolated_home, monkeypatch):
+    gcloud = tmp_path / "gcloud"
+    gcloud.mkdir()
+    (gcloud / "application_default_credentials.json").write_text("{}")
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(gcloud))
+    for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("freehand.runtime.auth.google_installed", lambda: True)
+    work = tmp_path / "work"
+    work.mkdir()
+    drv = Session(session.create(work, interactive=True), work)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.asked("Which service?")
+    drv.send("google vertex\r")
+    drv.asked("Google Vertex AI project")
+    drv.send("my-project\r")
+    drv.back()
+    cfg = drv.app.agent.cfg
+    assert cfg["provider"] == "openai-chat" and cfg["auth"] == "google" and cfg["model"] == "google/gemini-4-neon"
+    assert cfg["api_base"] == ("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
+                               "/endpoints/openapi")
+    assert "API key" not in drv.out
+    drv.quit()
+
+
 def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_back(tmp_path, monkeypatch):
     # Copied off the screen, a link with the thread's indent in every wrapped line does not open.
     url = "https://auth.example/authorize?" + "&".join(f"p{i}=value{i}" for i in range(30))

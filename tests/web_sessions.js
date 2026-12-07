@@ -37,7 +37,7 @@ function browser(render = false) {
     nearBottom: () => true, syncLatest() {}, syncOutbox() {}, removeWaiting() {}, pendingAttachments: () => [],
     add(node) { visible.push(node); return node; },
     userNode(event) { return { ...event, dataset: {}, classList }; },
-    setState(state) { view.state = state; },
+    setState(state) { view.state = state; }, syncModels() {},
     setChanges(data) { view.changes = data; },
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
     drawHistory(events) { visible = Array.from(events); },

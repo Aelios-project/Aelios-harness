@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from browser_ui import click, review_screenshots
+from browser_ui import click, key, review_screenshots
 from fakes import FakeResponses, say
 import test_web_e2e_more as e2e
 
@@ -173,3 +173,86 @@ def test_queued_file_reference_can_be_taken_back_as_a_card(attachments):
     assert page.eval("input.value") == 'New thought'
     assert page.eval("!document.querySelector('.note.queued') && Boolean(document.querySelector('.file-card'))")
     assert not model.requests
+
+
+@pytest.mark.parametrize(("extension", "mime"), [
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+])
+def test_office_documents_send_local_references_not_text(attachments, extension, mime):
+    page, model = attachments
+    name = f"带批注的文案.{extension}"
+    page.eval("setInput('按批注修改'); grow(); "
+              f"attach([new File([new Uint8Array([80,75,3,4,0])], {json.dumps(name)}, "
+              f"{{type:{json.dumps(mime)}}})])")
+    assert page.eval("view.files.map(f => f.path)") == [PREFIX + name]
+    assert page.eval("attachmentReads.length") == 0
+    assert page.eval("document.querySelector('.file-card-name').textContent") == name
+    page.eval("send()")
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.endswith(f"按批注修改\n\n{PREFIX}{name}")
+
+
+def test_text_mime_types_still_attach_contents_without_a_text_extension(attachments):
+    page, _ = attachments
+    types = ["text/plain", "application/json", "application/ld+json", "application/xml",
+             "application/xhtml+xml", "application/yaml", "application/x-yaml", "application/toml",
+             "application/javascript", "application/typescript", "application/x-sh", "application/sql"]
+    page.eval(f"attach({json.dumps(types)}.map((type, i) => new File(['contents'], 'file-' + i, {{type}})))")
+    page.wait_for(f"view.files.length === {len(types)} && !pendingAttachments().length")
+    assert page.eval("view.files.every(f => f.text === 'contents' && !f.path)")
+
+
+@pytest.mark.parametrize("failure", ["binary", "unreadable", "large"])
+def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(attachments, failure):
+    page, model = attachments
+    bad = {
+        "binary": "new File([new Uint8Array([0])], 'bad.txt', {type:'text/plain'})",
+        "unreadable": "{name:'bad.txt',type:'text/plain',size:1,text:async () => {throw Error('Unreadable')}}",
+        "large": "new File(['x'.repeat(200001)], 'bad.txt', {type:'text/plain'})",
+    }[failure]
+    page.eval("setInput('Keep my question'); grow(); "
+              f"attach([new File(['Notes'], 'notes.txt', {{type:'text/plain'}}), {bad}])")
+    page.wait_for("Boolean(document.querySelector('#thumbs .bad')) && view.files.length === 1")
+    click(page, '#send')
+    page.wait_for("$('notice').textContent.includes('Remove or reattach')")
+    key(page, 'Enter')
+    page.eval("send('queue')")
+    assert page.eval("view.session") is None
+    assert page.eval("input.value") == "Keep my question"
+    assert page.eval("view.files[0].text") == "Notes"
+    assert page.eval("Boolean(document.querySelector('#thumbs .bad'))")
+    assert not model.requests
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("$('notice').textContent.includes('移除或重新添加')")
+    page.eval("freehandLanguage('en')")
+    click(page, '#thumbs .bad button')
+    click(page, '#send')
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.endswith("Keep my question\n\nnotes.txt:\n```txt\nNotes\n```")
+    assert 'bad.txt' not in sent
+
+
+def test_browser_office_document_stays_visible_as_failed_and_blocks_send(attachments):
+    page, model = attachments
+    page.eval("desktop.pathFor = () => ''; setInput('Read the document'); grow(); "
+              "attach([new File([new Uint8Array([80,75,3,4,0])], 'paper.docx', "
+              "{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'})])")
+    page.wait_for("Boolean(document.querySelector('#thumbs .bad'))")
+    assert 'Requires a local file path' in page.eval("$('thumbs').textContent")
+    page.eval("send()")
+    assert page.eval("view.session") is None
+    assert page.eval("input.value") == 'Read the document'
+    assert not model.requests
+    # An error in another conversation must not block this draft.
+    page.eval("keepDraft(); view.session = 'other'; bringDraft(); "
+              "attach([new File([new Uint8Array([0])], 'bad.txt', {type:'text/plain'})])")
+    page.wait_for("Boolean(document.querySelector('#thumbs .bad'))")
+    page.eval("keepDraft(); view.session = null; bringDraft()")
+    click(page, '#thumbs .bad button')
+    page.eval("send()")
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    assert model.requests[0]["input"][0]["content"][0]["text"].endswith('Read the document')

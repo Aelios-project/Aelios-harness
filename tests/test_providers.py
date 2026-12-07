@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -496,6 +497,34 @@ def test_vendor_request_fields_and_thinking_switches():
     assert providers.takes_system("claude-fable-5-2") is True
 
 
+def test_glm_5_2_and_later_receive_the_reasoning_effort():
+    # Z.ai documents reasoning_effort from GLM-5.2; GLM-5.3 and later always think, GLM-5.2 can still turn it off.
+    def body(model, effort, host="https://api.z.ai/api/paas/v4"):
+        return providers.Chat().body(_glm_stub(host, model, effort))
+
+    for model in ("glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-6"):
+        on = body(model, "high", "https://open.bigmodel.cn/api/paas/v4")
+        assert on["thinking"] == {"type": "enabled"} and on["reasoning_effort"] == "high"
+        off = body(model, "none")
+        assert off["thinking"] == {"type": "enabled"} and "reasoning_effort" not in off
+    glm52 = body("glm-5.2", "max")
+    assert glm52["thinking"] == {"type": "enabled"} and glm52["reasoning_effort"] == "max"
+    glm52_off = body("glm-5.2", "none")
+    assert glm52_off["thinking"] == {"type": "disabled"} and "reasoning_effort" not in glm52_off
+    for model in ("glm-5.1", "glm-5", "glm-4.7"):
+        older = body(model, "high")
+        assert older["thinking"] == {"type": "enabled"} and "reasoning_effort" not in older
+
+
+def _glm_stub(api_base, model, effort):
+    class Stub:
+        cfg = {"api_base": api_base, "model": model, "reasoning_effort": effort, "send_reasoning": "auto"}
+        prompt = "sys"
+        tools: list = []
+        items = [{"role": "user", "content": "hi"}]
+    return Stub()
+
+
 def test_the_gateway_setting_picks_the_api_from_the_model_name(tmp_path):
     session.save_setting("gateway", {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "GW_KEY"})
     session.save_setting("model", "gw-gpt-6-astra")
@@ -682,3 +711,29 @@ def test_cancel_cuts_websocket_during_handshake(tmp_path, monkeypatch):
     finally:
         release.set()
         listener.close()
+
+
+def test_a_tool_result_written_as_content_parts_goes_out_as_a_string():
+    # A model may keep a tool result as content parts; a gateway that wants a string refuses it with HTTP 422.
+    chat = providers.Chat()
+    parts = [{"type": "input_text", "text": "README.md"}, {"type": "output_text", "text": " done"}]
+    items = [
+        {"role": "user", "content": [{"type": "input_text", "text": "list files"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "user", "content": [{"type": "input_text", "text": "thanks"}]},
+    ]
+    agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
+                            prompt="sys", items=items, tools=[])
+    sent = [m for m in chat.body(agent)["messages"] if m["role"] == "tool"]
+    assert sent == [{"role": "tool", "tool_call_id": "call_1", "content": "README.md done"}]
+    assert items[2]["content"] == parts                      # the transcript is not rewritten
+
+
+def test_a_tool_result_that_is_already_a_string_goes_out_unchanged():
+    chat = providers.Chat()
+    items = [{"role": "tool", "tool_call_id": "call_1", "content": "README.md"}]
+    agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
+                            prompt="sys", items=items, tools=[])
+    assert [m for m in chat.body(agent)["messages"] if m["role"] == "tool"] == items

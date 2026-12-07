@@ -18,6 +18,11 @@ client = wb.client
 chrome_page = e2e.chrome_page
 
 
+@pytest.fixture(autouse=True)
+def offline_discovery(monkeypatch):
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+
+
 def open_models(page):
     page.eval("void openSettings('account', 'advanced')")
     page.wait_for("Boolean(document.querySelector('[data-section=models] input[aria-label=\"Default model\"]'))")
@@ -211,7 +216,7 @@ def test_empty_model_and_effort_restore_defaults_and_custom_chatgpt_auth_is_reje
 
 def test_model_discovery_failure_keeps_custom_input_and_mobile_layout_fits(client, chrome_page, monkeypatch):
     def unavailable(cfg):
-        raise LookupError("Fixture endpoint does not list models")
+        raise RuntimeError("Fixture endpoint does not list models")
 
     monkeypatch.setattr(ui, "models_now", unavailable)
     monkeypatch.setattr(ui, "list_models", ui.models_now)
@@ -404,7 +409,9 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     edit(chrome_page, "Default model", "local-a")
     click(chrome_page, "Save")
     chrome_page.wait_for("!document.querySelector('[aria-label=\"Service preset\"]')")
-    assert calls == []
+    chrome_page.wait_for("document.querySelector('.connection-check-status')?.textContent"
+                         ".includes('2 models found')")
+    assert len(calls) == 2
     click(chrome_page, "Load models")
     chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 3")
     assert calls[-1]["api_base"] == "http://localhost:11434/v1" and calls[-1]["auth"] == "none"

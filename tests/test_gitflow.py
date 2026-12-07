@@ -3,6 +3,7 @@ the person, offline, with no model call."""
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -33,6 +34,25 @@ def repo(cwd: Path, remote: Path | None = None) -> None:
         git(remote, "init", "--bare", "-b", "main")
         git(cwd, "remote", "add", "origin", str(remote))
         git(cwd, "push", "-u", "origin", "main")
+
+
+def many_branches(cwd: Path, count: int = 205) -> list[str]:
+    repo(cwd)
+    head = git(cwd, "rev-parse", "HEAD").strip()
+    branches = [f"feature/{i:03d}" for i in range(count)]
+    subprocess.run(["git", "update-ref", "--stdin"], cwd=cwd,
+                   input="".join(f"create refs/heads/{branch} {head}\n" for branch in branches),
+                   text=True, capture_output=True, check=True)
+    git(cwd, "switch", branches[0])
+    return [*branches, "main"]
+
+
+def test_summary_lists_every_local_branch_even_beyond_two_hundred(client):
+    branches = many_branches(client.hub.cwd)
+    status, summary = get(client, "git-summary", folder=str(client.hub.cwd), pr="0")
+    assert status == 200
+    assert summary["branch"] == "feature/000"
+    assert summary["branches"] == branches
 
 
 @pytest.mark.parametrize("state, expected", [

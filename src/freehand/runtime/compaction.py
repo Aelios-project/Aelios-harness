@@ -1,4 +1,9 @@
-"""Opt-in, provider-neutral rolling summaries. Native recent messages stay intact."""
+"""Opt-in, provider-neutral rolling summaries. Native recent messages stay intact.
+
+Adapted from pi-mono (https://github.com/badlogic/pi-mono, MIT License, Copyright (c) 2026 Earendil Inc.):
+packages/coding-agent/src/core/compaction/compaction.ts and utils.ts, packages/coding-agent/src/core/messages.ts and
+packages/ai/src/utils/overflow.ts. See THIRD_PARTY_NOTICES.md for the full license.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -252,4 +257,5 @@ def overflow(exc: Any) -> bool:
             or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
                               r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
                               r"maximum prompt length|exceeded model token limit|context window exceeds|"
-                              r"reduce the length of the messages|exceeds the available context size", body, re.I)))
+                              r"reduce the length of the messages|exceeds the available context size|"
+                              r"exceeded the model's context size", body, re.I)))

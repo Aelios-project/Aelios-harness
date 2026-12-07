@@ -149,7 +149,8 @@ def test_logout_revokes_the_refresh_token(fake_auth, isolated_home):
 
 def test_list_models_shows_only_listed_plan_models_and_reads_api_key_lists(fake_auth, monkeypatch):
     assert auth.list_models("t", fake_auth.url + "/v1") == [{"slug": "gpt-6.1-sol", "name": "GPT-6.1 Sol"}]
-    monkeypatch.setattr(auth, "get_json", lambda url, token=None: {"data": [{"id": "gpt-x"}, {"object": "model"}]})
+    monkeypatch.setattr(auth, "get_json",
+                        lambda url, token=None, timeout=5: {"data": [{"id": "gpt-x"}, {"object": "model"}]})
     assert auth.list_models("sk-test") == [{"slug": "gpt-x", "name": "gpt-x"}]
 
 

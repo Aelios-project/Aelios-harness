@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
@@ -47,6 +48,7 @@ except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
+COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -166,6 +168,23 @@ def _retry_after(headers: Any) -> float | None:
 def response_timeout(agent: Any) -> float:
     value = agent.cfg.get("stream_idle_timeout_ms")
     return max(0.001, float(300000 if value is None else value) / 1000)
+
+
+def image_mime(data: bytes) -> str:
+    """Supported image MIME sniffed from the leading bytes, or "" when the payload is not one.
+
+    The extension is not evidence: a .png that is an HTML error page, a truncated download or a placeholder will be
+    rejected by the API for the whole request, and because the part stays in the transcript every later turn (and every
+    crash resume) fails the same way. Sniffing keeps a bad file a tool error the model can see and work around."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
 
 
 def _data_url(url: str) -> tuple[str, str] | None:
@@ -337,6 +356,8 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if cfg.get("service_tier") is not None:
+            body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
@@ -635,6 +656,8 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
+    if not req.has_header("User-agent"):
+        req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
             with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
@@ -697,6 +720,9 @@ def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     off = eff in ("none", "off")
     if "openrouter.ai" in host:
         return {"reasoning": {"effort": "none" if off else eff}}
+    if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
+        # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
+        return {"reasoning_effort": "none" if off else eff}
     if host.endswith("deepseek.com") or slug.startswith(("deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")):
         if off:
             return {"thinking": {"type": "disabled"}}
@@ -713,13 +739,18 @@ def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
             return {"thinking": {"type": "disabled" if off else "enabled"}}
         return {}
     if host.endswith(("bigmodel.cn", "z.ai")) or slug.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")):
-        if slug.startswith("glm-5.3"):
+        if re.match(r"glm-(?:5\.[3-9]|[6-9])", slug):     # GLM-5.3 and later always think; disabled -> error
             return {"thinking": {"type": "enabled"}} if off else {"thinking": {"type": "enabled"},
                                                                   "reasoning_effort": eff}
+        if slug.startswith("glm-5.2") and not off:
+            return {"thinking": {"type": "enabled"}, "reasoning_effort": eff}
         return {"thinking": {"type": "disabled" if off else "enabled"}}
+    if slug == "minimax-m4" and host in ("api.minimax.io", "api.minimax.cn", "api.minimaxi.com"):
+        # M4 always reasons adaptively; off/none are not valid effort values.
+        return {"reasoning_effort": eff} if eff in ("low", "medium", "high", "xhigh", "max") else {}
     if host.endswith(("minimax.io", "minimax.cn", "minimaxi.com")) or slug.startswith(("minimax-m2", "minimax-m3")):
-        if slug.startswith("minimax-m3.1"):
-            return {}                                          # MiniMax-M3.1-Flash always thinks; disabled/none -> 400
+        if slug.startswith("minimax-m3.1"):                # always thinks, low to max; disabled/none -> 400
+            return {} if off else {"reasoning_effort": eff}
         if slug.startswith("minimax-m3"):
             return {"thinking": {"type": "disabled" if off else "adaptive"}}
         return {}                                              # MiniMax-M2.x always thinks
@@ -869,7 +900,7 @@ class Chat:
                 return [clean(part) for part in value]
             if not isinstance(value, dict):
                 return value
-            if value.get("type") == "image_url":
+            if value.get("type") in ("image_url", "input_image", "image"):
                 removed += 1
                 return {"type": "text", "text": IMAGE_REMOVED}
             out = dict(value)
@@ -894,6 +925,42 @@ class Chat:
         return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
                                                   "parameters": t["parameters"]}} for t in specs]
 
+    @staticmethod
+    def normalize_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Repair known image wrappers on send; the editable transcript keeps the original attachments."""
+        def image(block: Any) -> Any:
+            if not isinstance(block, dict) or block.get("type") not in ("image_url", "input_image", "image"):
+                return block
+            kind = block["type"]
+            raw = block.get("image_url")
+            if (kind == "image_url" and isinstance(raw, dict)
+                    and isinstance(raw.get("url"), str) and raw["url"]):
+                return block
+            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+            detail = block.get("detail")
+            if kind == "image":
+                source = block.get("source")
+                raw = None
+                if Anthropic.valid_image_source(source):
+                    raw = (source["url"] if source["type"] == "url" else
+                           f"data:{source['media_type']};base64,{source['data']}")
+            # Models sometimes paste an entire image block into its own image_url field.
+            while isinstance(raw, dict):
+                detail = raw.get("detail", detail)
+                if isinstance(raw.get("url"), str) and raw["url"]:
+                    raw = raw["url"]
+                    break
+                raw = raw.get("image_url")
+            if isinstance(raw, str) and raw:
+                url = {"url": raw}
+                if detail in ("auto", "low", "high"):
+                    url["detail"] = detail
+                return {"type": "image_url", "image_url": url, **cache}
+            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.", **cache}
+
+        return [{**m, "content": [image(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
+                for m in items]
+
     def body(self, agent: Any) -> dict[str, Any]:
         cfg = agent.cfg
         host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
@@ -901,7 +968,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in agent.items:
+        for it in self.normalize_images(agent.items):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -921,7 +988,9 @@ class Chat:
             else:
                 if mistral and role == "user" and messages and messages[-1].get("role") == "tool":
                     messages.append({"role": "assistant", "content": "Done."})
-                messages.append(it)
+                # A tool result the model wrote as content parts is refused by a gateway that wants a
+                # string there; the transcript keeps what the model wrote.
+                messages.append({**it, "content": _plain(it.get("content"))} if role == "tool" else it)
         if "openrouter.ai" in host and ("anthropic/" in raw or slug.startswith("claude-")):
             messages = _chat_mark_anthropic_cache(messages)
         stream = bool(cfg.get("stream", True))
@@ -1111,16 +1180,31 @@ NO_ADAPTIVE_THINKING = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-
                         "claude-sonnet-4-0", "claude-3")
 
 
-def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout: float = 300) -> Any:
+VERTEX = re.compile(r"(?P<root>https?://[^/]+/v1)/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/?")
+
+
+def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout: float = 300,
+                     google: bool = False) -> Any:
     """An SDK client. Loopback addresses (a local gateway, a test double) never go through a proxy: the SDK mounts the
     system proxy for every host, and unlike urllib it ignores the macOS proxy exception list, so 127.0.0.1 would be
-    sent to the proxy. A mount of None is httpx's own "no proxy" rule (the same one NO_PROXY produces)."""
+    sent to the proxy. A mount of None is httpx's own "no proxy" rule (the same one NO_PROXY produces).
+
+    *google*: *api_key* is a Google access token and *base_url* a Vertex AI location
+    (https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>); the SDK's Vertex client puts
+    the model in the path and the API version in the body."""
     import anthropic
-    kwargs: dict[str, Any] = {"api_key": api_key, "base_url": base_url, "max_retries": max_retries, "timeout": timeout}
+    kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
     if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
         kwargs["http_client"] = anthropic.DefaultHttpxClient(
             mounts={"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None})
-    return anthropic.Anthropic(**kwargs)
+    vertex = VERTEX.fullmatch(base_url) if google else None
+    if google and not vertex:
+        raise ValueError(f"{base_url} is not a Vertex AI address like "
+                         "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global")
+    if vertex:
+        return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
+                                         region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
+    return anthropic.Anthropic(api_key=api_key, **kwargs)
 
 
 class Anthropic:
@@ -1308,12 +1392,69 @@ class Anthropic:
         return [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"],
                  "eager_input_streaming": True} for t in specs]
 
+    @staticmethod
+    def valid_image_source(source: Any) -> bool:
+        """Check the source schema, not the payload: existing API-native images must keep their bytes and URLs."""
+        if not isinstance(source, dict):
+            return False
+        if source.get("type") == "url":
+            return isinstance(source.get("url"), str) and bool(source["url"])
+        return (source.get("type") == "base64"
+                and source.get("media_type") in ("image/png", "image/jpeg", "image/gif", "image/webp")
+                and isinstance(source.get("data"), str) and bool(source["data"]))
+
+    def materialize_images(self, items: list[dict[str, Any]], workdir: str) -> list[dict[str, Any]]:
+        """Resolve local image blocks only on the wire, so a bad attachment cannot poison later turns."""
+        def image(block: dict[str, Any]) -> dict[str, Any]:
+            if self.valid_image_source(block.get("source")):
+                return block
+            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+
+            def unavailable(reason: str) -> dict[str, Any]:
+                return {"type": "text", "text": "[harness] image not sent: " + reason, **cache}
+
+            raw = block.get("path")
+            if not isinstance(raw, str) or not raw:
+                return unavailable("missing or invalid source and no local image path.")
+            if "\x00" in raw:
+                return unavailable("local image path contains a NUL byte.")
+            try:
+                path = Path(raw).expanduser()
+                if not path.is_absolute():
+                    path = Path(workdir) / path
+                # Pipes and devices can block a model call indefinitely; only regular files are attachments.
+                if not path.is_file():
+                    return unavailable(f"{raw!r} does not exist or is not a regular file.")
+                with path.open("rb") as f:
+                    head = f.read(12)
+                    mime = image_mime(head)
+                    if not mime:
+                        return unavailable(f"{raw!r} is not a supported PNG, JPEG, GIF or WEBP image.")
+                    data = head + f.read()
+            except (OSError, ValueError, RuntimeError) as exc:
+                return unavailable(f"could not read {raw!r}: {exc}")
+            return {"type": "image", "source": {"type": "base64", "media_type": mime,
+                                               "data": base64.b64encode(data).decode("ascii")}, **cache}
+
+        def content(blocks: list[Any]) -> list[Any]:
+            out = []
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "image":
+                    out.append(image(b))
+                elif isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                    out.append({**b, "content": content(b["content"])})
+                else:
+                    out.append(b)
+            return out
+
+        return [{**m, "content": content(m["content"])} if isinstance(m.get("content"), list) else m for m in items]
+
     def params(self, agent: Any) -> dict[str, Any]:
         cfg = agent.cfg
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        messages = self.sendable(agent.items)
+        messages = self.materialize_images(self.sendable(agent.items), cfg.get("workdir") or "/app")
         system = takes_system(model)
         # A system message must precede an assistant message or end the list. One that does not (the person's next
         # message, or an item the model appended to its transcript, follows it), and every one on a model that takes
@@ -1325,12 +1466,14 @@ class Anthropic:
             "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
             "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
         }
-        if not old:
+        effort = str(cfg.get("reasoning_effort") or "medium")
+        if not old and effort in ("none", "off"):    # Claude has no "none" effort: thinking is turned off instead
+            params["thinking"] = {"type": "disabled"}
+        elif not old:
             thinking: dict[str, Any] = {"type": "adaptive"}
             if cfg.get("reasoning_summary"):
                 thinking["display"] = "summarized"
             params["thinking"] = thinking
-            effort = str(cfg.get("reasoning_effort") or "medium")
             params["output_config"] = {"effort": effort}
         if not cfg.get("parallel_tool_calls", True):
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
@@ -1346,7 +1489,7 @@ class Anthropic:
             raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
                                                              f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
         client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
-                                  timeout=response_timeout(agent))
+                                  timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
         params = self.params(agent)
         points = self.cache_points(agent.request_ends, params["messages"])
         agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
@@ -1431,7 +1574,54 @@ class Anthropic:
             agent._check_cancel()
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic}
+class Copilot(Chat):
+    """Official SDK inference, using Chat-shaped editable history and Freehand-owned tool execution."""
+
+    name = COPILOT
+    api_base = "https://api.githubcopilot.com"
+    api_key_env = "COPILOT_GITHUB_TOKEN"
+
+    def __init__(self) -> None:
+        self.bridge = None
+
+    def close(self) -> None:
+        if self.bridge is not None:
+            self.bridge.close()
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        try:
+            from . import copilot
+        except ImportError:
+            import copilot
+        cfg = agent.cfg
+        if (cfg.get("gateway") or (cfg.get("api_base") or self.api_base).rstrip("/") != self.api_base
+                or cfg.get("auth") not in (None, "auto") or cfg.get("request_extra")
+                or cfg.get("max_output_tokens")):
+            raise HTTPStatusError(400, "Copilot uses the official SDK sign-in; custom endpoints, authentication "
+                                  "modes, request_extra and max_output_tokens are not supported.")
+        if self.bridge is None:
+            self.bridge = copilot.Bridge()
+        body = {"model": cfg["model"], "prompt": agent.prompt, "items": agent.items, "tools": agent.tools,
+                "effort": cfg.get("reasoning_effort")}
+        agent.sending(body, "items")
+        agent._last_transport = "copilot-sdk"
+        agent._resp = self.bridge
+
+        def notify(message: dict[str, Any]) -> None:
+            if message.get("event"):
+                agent._response_started = True
+                agent._on_stream(message["event"], message.get("data") or {})
+        try:
+            return self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
+                                       check=agent._check_cancel)
+        except copilot.CopilotError as exc:
+            agent._check_cancel()
+            raise HTTPStatusError(exc.status, str(exc)) from None
+        finally:
+            agent._resp = None
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
@@ -1640,8 +1830,10 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
         return items
-    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses, CHAT: chat_to_responses}.get(src)
-    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic, CHAT: responses_to_chat}.get(dst)
+    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
+               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
+    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
+                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

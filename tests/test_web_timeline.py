@@ -11,11 +11,8 @@ from freehand import server
 
 
 @pytest.fixture()
-def page(tmp_path, isolated_home):
-    chrome = e2e._find_chrome()
-    if not chrome:
-        pytest.skip("Chrome/Chromium not installed")
-    page = e2e.CDPPage(chrome)
+def page(tmp_path, isolated_home, chrome_binary):
+    page = e2e.CDPPage(chrome_binary)
     httpd, hub = server.make_server(tmp_path, 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:

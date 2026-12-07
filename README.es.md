@@ -22,6 +22,10 @@
 > 🧭 **Freehand forma parte de la serie AgentOpt**, que cubre cada parte de un sistema de agentes: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. Consulta la [página de la serie AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
 
+<p align="center">
+  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
+</p>
+
 **Un arnés de agente (agent harness) que deja las decisiones en manos del modelo.**
 
 Freehand le da a un modelo de vanguardia una descripción de unas 200 palabras de su entorno de ejecución, una sola
@@ -44,6 +48,10 @@ modelo sabe tomarlas bien: con modelos menos potentes, los arneses tradicionales
 <p align="center">
   <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand frente a los arneses oficiales, OpenCode, Pi y DeepSeek Harness, como promedio de cinco benchmarks con GPT-6-astra y Claude Opus 5.5: mejor puntuación media (63.2%), menor costo medio por tarea ($3.23) y menor tiempo medio normalizado por tarea (31.7 minutos).">
 </p>
+
+## Novedades
+
+- **[2026.12]** 📄 Publicamos el [artículo de Freehand](https://arxiv.org/abs/2612.02442) y lanzamos `freehand-ai` como código abierto en [PyPI](https://pypi.org/project/freehand-ai/).
 
 ## Instalación
 
@@ -94,8 +102,18 @@ Todos los comandos, teclas, comandos de barra diagonal y opciones de configuraci
 </p>
 
 La aplicación de escritorio es opcional: los archivos, los cambios, Git y una terminal aparecen junto a la
-conversación, y comparte sus sesiones y su configuración con la interfaz de terminal. Aún no se han publicado
-instaladores firmados, así que compílala desde el código fuente (Node 22.12 o posterior, y `freehand` instalado como se
+conversación, y comparte sus sesiones y su configuración con la interfaz de terminal.
+
+Los instaladores de vista previa sin firmar (macOS Apple Silicon `.dmg`/`.zip` y Linux `.AppImage`, `.deb` y `.rpm`)
+están disponibles en [GitHub Releases](https://github.com/microsoft/FreeHand/releases). Como todavía no hay
+compilaciones firmadas y notarizadas para macOS, arrastra **Freehand.app** a **Applications** y elimina el atributo
+de cuarentena una vez antes de abrirla:
+
+```bash
+xattr -cr /Applications/Freehand.app
+```
+
+También puedes compilarla desde el código fuente (Node 22.12 o posterior, y `freehand` instalado como se
 indica en [Instalación](#instalación)):
 
 ```bash
@@ -130,6 +148,11 @@ demás.**
 | Qué herramientas usar (ejecución) | decenas de herramientas prediseñadas | una sola herramienta `bash`, con la que el modelo construye lo que necesite la tarea |
 | Cuánto dura un comando (ejecución) | tiempos de espera e intervalos de sondeo fijos | el modelo fija el tiempo de espera de cada comando y puede ejecutar trabajos en segundo plano |
 | Qué permanece en el contexto (memoria) | compactación automática con un umbral fijo | el modelo gestiona su propio contexto durante la ejecución |
+
+La compactación automática sigue disponible como opción y está desactivada por defecto. Si la prefieres,
+actívala en **Settings → Context** o en `config.json`;
+consulta [docs/config.md](docs/config.md#optional-context-compaction).
+Su implementación está adaptada de [pi](https://github.com/badlogic/pi-mono).
 
 Antes de que empiece la tarea, el modelo ve unos 0.35K tokens y una sola herramienta. Después de cada turno, también ve
 su propio medidor: tamaño del contexto, tokens (con la parte almacenada en caché), costo y tiempo transcurrido.

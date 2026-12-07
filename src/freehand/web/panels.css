@@ -146,8 +146,10 @@ dialog.stacked { z-index: 2; }
 .preview-content > .file-preview { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 20px 24px;
   overscroll-behavior: contain; }
 .preview-content > .file-preview[hidden] { display: none; }
-.preview-content > .pdf-document { display: flex; padding: 0; overflow: hidden; }
-#drawer .preview-pdf { display: block; flex: 1; min-height: 0; width: 100%; height: 100%; border: 0; border-radius: 0; }
+.preview-content > :is(.pdf-document, .html-document) { display: flex; padding: 0; overflow: hidden; }
+#drawer :is(.preview-pdf, .preview-html) { display: block; flex: 1; min-height: 0; width: 100%; height: 100%;
+  border: 0; border-radius: 0; }
+#drawer .preview-html { background: white; color-scheme: light; }
 .preview-content .preview-markdown { padding: 24px 28px; background: var(--bg); border-radius: 4px;
   box-shadow: 0 2px 14px #0000000a; }
 .preview-content .preview-source .code { margin-top: 0; }
@@ -160,7 +162,7 @@ dialog.stacked { z-index: 2; }
 .preview-fallback-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 @media (max-width: 480px) {
   .preview-parent, .preview-separator { display: none; }
-  .preview-content > .file-preview:not(.pdf-document) { padding: 14px; }
+  .preview-content > .file-preview:not(.pdf-document, .html-document) { padding: 14px; }
   .preview-content .preview-markdown { padding: 18px; }
 }
 

@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from freehand.runtime import auth
 from freehand.workbench import WorkbenchError, git, git_root, require, run
@@ -100,7 +101,7 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
            "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),
-           "branches": _try(root, "for-each-ref", "--sort=-committerdate", "--count=200",
+           "branches": _try(root, "for-each-ref", "--sort=-committerdate",
                             "--format=%(refname:short)", "refs/heads").splitlines(),
            "pr": pull_request(root, branch) if pr and remote and branch and branch != base else None}
     out["quick"] = quick_action(out)
@@ -176,7 +177,8 @@ def create_pr(root: Path, title: str = "", body: str = "") -> dict[str, Any]:
         url = next((w for w in reversed(out.split()) if w.startswith("https://")), "")
         return {"url": url, "output": out, "created": True}
     require(s["web"], "Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.")
-    return {"url": f"{s['web']}/compare/{s['default'] or 'main'}...{s['branch']}?expand=1", "created": False}
+    base, head = quote(s["default"] or "main", safe=""), quote(s["branch"], safe="")
+    return {"url": f"{s['web']}/compare/{base}...{head}?expand=1", "created": False}
 
 
 def branch_name(raw: Any) -> str:

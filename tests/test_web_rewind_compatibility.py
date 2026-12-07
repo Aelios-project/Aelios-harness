@@ -18,6 +18,7 @@ def finish(c, commit, *, journal=True):
     c.snaps.finish(commit, changes['to'])
     if journal:
         c.agent.journal('changes', files=changes['files'], commit=commit, to=changes['to'])
+        c.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
 
 
 def old_service(page):

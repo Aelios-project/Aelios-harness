@@ -50,14 +50,26 @@ def test_http_retries_end_without_spending_the_stream_budget(runner):
         ("request", n, 4) for n in range(1, 5)]
 
 
-def test_interrupted_stream_has_five_reconnections_and_preserves_input(runner):
+@pytest.mark.parametrize("edited", [False, True])
+def test_interrupted_stream_has_five_reconnections_and_preserves_input(runner, edited):
     mod, agent, waits, events, sends, script = runner
+    agent.edited_pending = edited
     script([mod.StreamInterrupted("cut")] * 6)
     with pytest.raises(mod.ModelError):
         agent.call_model()
     assert len(sends) == 6 and all(items == sends[0] for items in sends)
     assert waits == pytest.approx([.2, .4, .8, 1.6, 3.2])
     assert all(e["layer"] == "stream" and e["max_retries"] == 5 for k, e in events if k == "retry")
+
+
+def test_unrelated_stream_validation_keeps_its_retry_budget(runner):
+    mod, agent, waits, events, sends, script = runner
+    agent.edited_pending = True
+    error = {"code": "validation_error", "message": "Unsupported service tier"}
+    script([mod.StreamFailure(error["code"], json.dumps({"error": error})), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 2 and sends[0] == sends[1] and waits == [.2]
+    assert agent.edited_pending is True
 
 
 @pytest.mark.parametrize("code,status", [("insufficient_quota", 429), ("quota_exceeded", 503),

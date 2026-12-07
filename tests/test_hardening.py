@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -96,6 +98,57 @@ def test_pre_and_post_bash_hooks_block_and_record(tmp_path):
     assert outs[1].startswith("allowed\n[exit 0")
     records = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert any(r["event"] == "post_bash" and r["command"] == "echo allowed" for r in records)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="background processes behave differently under cmd.exe")
+def test_a_pre_bash_hook_that_starts_a_background_process_returns_at_once(tmp_path, monkeypatch):
+    pid_file = tmp_path / "hook.pid"
+    monkeypatch.setattr(hooks, "configured",
+                        lambda event: [{"command": f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}",
+                                        "timeout_s": 6.0}])
+    started = time.monotonic()
+    try:
+        assert hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True) is None
+        assert time.monotonic() - started < 3.0          # the hook itself exited at once
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="background processes behave differently under cmd.exe")
+def test_an_observational_hook_that_starts_a_background_process_returns_at_once(tmp_path, monkeypatch):
+    pid_file = tmp_path / "hook.pid"
+    monkeypatch.setattr(hooks, "configured",
+                        lambda event: [{"command": f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}",
+                                        "timeout_s": 6.0}])
+    started = time.monotonic()
+    try:
+        assert hooks.run_event("post_turn", {"command": "echo hi"}, blocking=False) is None
+        assert time.monotonic() - started < 3.0          # no stall for the background process
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent(tmp_path, monkeypatch):
+    script = tmp_path / "refuse.py"
+    script.write_text("import sys\nprint('refused on stdout')\nsys.exit(1)\n")
+    monkeypatch.setattr(hooks, "configured",
+                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 5.0}])
+    assert hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True) == "refused on stdout"
+
+
+def test_a_blocking_hook_that_never_reads_stdin_returns_promptly_with_a_large_event(monkeypatch):
+    monkeypatch.setattr(hooks, "configured", lambda event: [{"command": "exit 0", "timeout_s": 5.0}])
+    started = time.monotonic()
+    assert hooks.run_event("pre_bash", {"command": "x" * 1_000_000}, blocking=True) is None
+    assert time.monotonic() - started < 3.0              # the 1 MB event never blocks the hook run
 
 
 # ---- 3. Proxy CONNECT & WebSocket fallback to HTTP ----------------------------------------------------------------- #
@@ -202,6 +255,7 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     (stale_snap / "workdir").write_text(str(tmp_path / "does-not-exist") + "\n")
     old_ts = time.time() - 40 * 86400
     os.utime(old_trash, (old_ts, old_ts))
+    os.utime(stale_snap, (old_ts, old_ts))
 
     cli.main(["doctor"])
     doc_out = capsys.readouterr().out
@@ -215,6 +269,101 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     gc_out = capsys.readouterr().out
     assert "Freed" in gc_out
     assert not old_trash.exists() and not orphan_trace.exists() and not rotated_log.exists() and not stale_snap.exists()
+
+
+@pytest.mark.parametrize("web", [False, True], ids=["cli", "web"])
+def test_gc_retention_starts_when_session_moves_to_trash(web, tmp_path, isolated_home):
+    if web:
+        hub = server.Hub(tmp_path)
+        folder = hub.create(None).dir
+    else:
+        folder = session.create(None, interactive=True)
+    old_ts = time.time() - 45 * 86400
+    if web:
+        hub.remove(folder.name)
+        dest = isolated_home / "trash" / folder.name
+    else:
+        dest = session.trash(folder)
+
+    os.utime(dest, (old_ts, old_ts))
+    assert cli.main(["gc"]) == 0
+    assert dest.is_dir()
+
+    os.utime(dest / session.TRASHED_AT, (old_ts, old_ts))
+    os.utime(dest, None)
+    assert cli.main(["gc"]) == 0
+    assert not dest.exists()
+
+
+def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_trashed_session(tmp_path, isolated_home):
+    unmounted = isolated_home / "snapshots" / "usb-1234"          # a project on a drive that is not plugged in
+    unmounted.mkdir(parents=True)
+    (unmounted / "workdir").write_text(str(tmp_path / "Volumes" / "usb" / "project") + "\n")
+    folder = session.create(None, interactive=True)
+    trace = isolated_home / "trace" / folder.name
+    trace.mkdir(parents=True)
+    session.trash(folder)
+    clash = isolated_home / "trace" / "20261201-000000-abcdef"    # trashed twice under one name
+    clash.mkdir(parents=True)
+    (isolated_home / "trash" / "20261201-000000-abcdef-1764547200").mkdir(parents=True)
+
+    assert cli.main(["gc"]) == 0
+    assert unmounted.is_dir() and trace.is_dir() and clash.is_dir()
+
+    old_ts = time.time() - 45 * 86400
+    os.utime(unmounted, (old_ts, old_ts))
+    assert cli.main(["gc"]) == 0
+    assert not unmounted.exists()
+
+
+@pytest.mark.parametrize("has_lock_file", [True, False], ids=["ran", "never-ran"])
+def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, isolated_home, monkeypatch):
+    import fcntl
+    folder = session.create(None, interactive=True)
+    lock = folder / ".state" / "session.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.unlink(missing_ok=True)
+    if has_lock_file:
+        lock.touch()
+    held = []
+    real_move = shutil.move
+
+    def move(src, dst):
+        with open(lock, "a+") as f:                               # what a turn starting in another Freehand does
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except BlockingIOError:
+                held.append(True)
+        return real_move(src, dst)
+
+    monkeypatch.setattr(shutil, "move", move)
+    assert session.trash(folder).is_dir()
+    assert held == [True]
+
+
+@pytest.mark.parametrize("kind", ["title", "messages"])
+def test_an_interrupted_save_leaves_the_previous_session_files(kind, tmp_path, isolated_home, monkeypatch):
+    hub = server.Hub(tmp_path)
+    c = hub.create(None)
+    c.save_messages([{"text": "first"}])
+    session.set_title(c.dir, "Before")
+    real_write = Path.write_text
+
+    def cut_off(self, data, *args, **kwargs):                     # killed halfway through the write
+        real_write(self, data[: len(data) // 2], *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_text", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        if kind == "title":
+            session.set_title(c.dir, "After")
+        else:
+            c.save_messages([{"text": "first"}, {"text": "second"}])
+    monkeypatch.setattr(Path, "write_text", real_write)
+    assert session.info(c.dir).get("title") == "Before"
+    assert c.messages() == [{"text": "first"}]
 
 
 def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys):

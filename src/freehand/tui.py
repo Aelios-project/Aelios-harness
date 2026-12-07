@@ -472,7 +472,7 @@ class LogConsole:
                 end = self.starts[n + 1] if n + 1 < len(self.starts) else self.log._count()
                 self.log.show_line(min(self.starts[n] + within, max(end - 1, self.starts[n])))
 
-    def redraw_from(self, n: int) -> None:
+    def redraw_from(self, n: int, *, preserve_view: bool = False) -> None:
         with self.lock:
             if n >= len(self.blocks):
                 return
@@ -485,7 +485,7 @@ class LogConsole:
             for i, text in enumerate(texts):
                 self.starts[n + i] = line
                 line += text.count("\n")
-            self.log.splice(self.starts[n], "".join(texts), whole=n == 0)
+            self.log.splice(self.starts[n], "".join(texts), whole=n == 0 and not preserve_view)
 
 
 class LogControl(UIControl):

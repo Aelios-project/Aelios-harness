@@ -22,6 +22,10 @@
 > 🧭 **Freehand は AgentOpt シリーズの一つです**。シリーズはエージェントシステムの各部分を扱います：[SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**。詳しくは [AgentOpt シリーズのページ](https://microsoft.github.io/SkillOpt/agentopt/) をご覧ください。
 <!-- agentopt-series-line:end -->
 
+<p align="center">
+  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
+</p>
+
 **判断をモデルに委ねるエージェントハーネスです。**
 
 Freehand は、フロンティアモデルに約 200 語の実行環境の説明と
@@ -40,6 +44,10 @@ Codex、Claude Code、Gemini CLI、OpenCode、Pi、DeepSeek Harness と比較し
 <p align="center">
   <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand とファーストパーティのハーネス、OpenCode、Pi、DeepSeek Harness の比較（GPT-6-astra と Claude Opus 5.5 による五つのベンチマークの平均）：平均スコアは最高（63.2%）、タスクあたりの平均コストは最低（$3.23）、タスクあたりの正規化平均時間は最短（31.7 分）。">
 </p>
+
+## ニュース
+
+- **[2026.12]** 📄 [Freehand の論文](https://arxiv.org/abs/2612.02442) を公開し、`freehand-ai` を [PyPI](https://pypi.org/project/freehand-ai/) でオープンソース化しました。
 
 ## インストール
 
@@ -88,7 +96,17 @@ freehand web              # the same sessions in a browser window
   <sub>デスクトップアプリで動作する GPT-6-astra（起動時から収録）。モデルによる 22 秒間の作業を 2 倍速で再生しています。</sub>
 </p>
 
-デスクトップアプリは必須ではありません。ファイル、変更内容、Git、ターミナルが会話の横に並び、セッションと設定はターミナル版と共有されるため、一方で始めたセッションをもう一方で続けられます。署名済みのインストーラーはまだ公開していないため、ソースからビルドしてください（Node 22.12 以降と、[インストール](#インストール)の手順で導入した
+デスクトップアプリは必須ではありません。ファイル、変更内容、Git、ターミナルが会話の横に並び、セッションと設定はターミナル版と共有されるため、一方で始めたセッションをもう一方で続けられます。
+
+未署名のプレビュー版インストーラー（macOS Apple Silicon 向け `.dmg`/`.zip` および Linux 向け `.AppImage`、`.deb`、`.rpm`）は
+[GitHub Releases](https://github.com/microsoft/FreeHand/releases) からダウンロードできます。署名・公証済みの macOS
+ビルドはまだ公開していないため、**Freehand.app** を **Applications** にドラッグした後、初回起動前にターミナルで一度だけ次を実行して検疫属性を解除してください：
+
+```bash
+xattr -cr /Applications/Freehand.app
+```
+
+ソースからビルドすることもできます（Node 22.12 以降と、[インストール](#インストール)の手順で導入した
 `freehand` が必要です）。
 
 ```bash
@@ -117,6 +135,10 @@ https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
 | 使うツール（実行） | あらかじめ設計された数十個のツール | `bash` ツール一つ（タスクに必要なものはモデルがそこから組み立てる） |
 | コマンドの実行時間（実行） | 固定のタイムアウトとポーリング間隔 | モデルがコマンドごとにタイムアウトを設定（ジョブのデタッチ実行も可能） |
 | コンテキストに残すもの（記憶） | 固定しきい値での自動圧縮 | モデルが実行時に自身のコンテキストを管理 |
+
+自動圧縮もオプションとして用意されており、既定ではオフです。使いたい場合は **Settings → Context** または
+`config.json` で有効にできます。詳しくは [docs/config.md](docs/config.md#optional-context-compaction) をご覧ください。
+実装は [pi](https://github.com/badlogic/pi-mono) を基にしています。
 
 タスクの開始前にモデルが目にするのは、約
 0.35K トークンとツール一つだけです。さらに各ターンの後には、自身のメーターも表示されます。内容は、コンテキストサイズ、トークン数（キャッシュされた分を含む）、コスト、経過時間です。

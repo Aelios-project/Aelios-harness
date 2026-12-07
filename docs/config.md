@@ -28,6 +28,7 @@ replaced by defaults and never written over.
 | `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
+| `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
 | `api_key_env` | a variable name | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
@@ -42,8 +43,8 @@ replaced by defaults and never written over.
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
-`model`, `api_base`, `api_key_env`, `auth` and `request_extra` belong to the `provider` in the same file; a session
-started with another `--provider` does not take them.
+`model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
+file; a session started with another `--provider` does not take them.
 
 ### Models settings (web and desktop)
 
@@ -68,12 +69,42 @@ settings. The default connection cannot be deleted until another default is sele
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
 
-**Model limits & overrides** provides a connection-level context window and output token limit, plus an editor
-for exact model IDs. Each model can override effort, context window, output limit and Chat Completions request
-parameters. Empty model fields inherit the connection default; a model-specific extra-parameters object replaces
-the connection-level object rather than deep-merging it. An empty context window uses the model catalog;
-an empty output limit uses the runtime default. ChatGPT sign-in ignores the output-token request limit.
-Extra request parameters are Chat Completions only, not a generic parameter surface for every protocol.
+On the new-session page, the composer's model picker lists the other saved connections' models in a group under
+each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
+the model for the new conversation. A connection without a default model gets the picked model saved as its
+default in the same step.
+
+**Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
+last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
+the profile's `name` and `config` in `config.json` (a `models` key), and the composer's model picker — in a
+conversation and on the new-session page — and the terminal's `/model` then offer exactly that list without asking
+the service. **Use the service's list** removes the key and pickers ask the service again; the connection check and
+**Load models** always ask the service live.
+
+**Model limits** are visible beside the model picker. Choosing or typing a known model ID fills its context
+window and output token limit from a bundled models.dev snapshot and the local metadata cache. This also works
+before a new connection is saved, without fetching a remote model list. Unknown IDs remain usable: enter the
+service's limits yourself or leave them empty. No model request or catalog download happens to fill these fields.
+
+Automatic values, including edits to those suggestions, are saved **for the selected model only**. Existing
+connection-wide limits and manual entries are kept; switching models never overwrites a manual edit. The
+**Per-model overrides** editor also accepts effort, Responses processing tiers and Chat Completions request
+parameters for exact model IDs.
+Empty override fields inherit the connection default. An extra-parameters object replaces the connection-level
+object rather than deep-merging it. An empty context window uses the model catalog; an empty output limit uses
+the runtime default. ChatGPT sign-in ignores the output-token request limit. Extra request parameters are Chat
+Completions only, not a generic parameter surface for every protocol.
+
+Catalog values are suggestions, not a guarantee of your endpoint's allowance. When the same model ID has
+conflicting catalog entries, the snapshot uses the smallest reported limit; adjust it to match your service.
+`freehand models --sync` explicitly refreshes local context windows, output limits, capabilities and pricing.
+Saved model overrides still take precedence and are not rewritten by a sync. Context lookup retains its existing
+cache and built-in-table precedence, with the bundled snapshot as an additional offline fallback. This does not
+enable context compaction; that remains a separate setting.
+
+The snapshot ships with the Python package and desktop app; builds and normal use do not download it. Maintainers
+can update it with `uv run python scripts/model-metadata.py`, or generate it offline with
+`uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
 Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
@@ -93,6 +124,48 @@ connection save or switch preserves it as a profile. `connections` and `active_c
 the active profile's fields remain at the top level for existing CLI/config workflows. **Advanced** edits that
 active connection alongside retry and shell limits. Gateway JSON still routes by model name and takes precedence
 over the endpoint. No connection discovery or inference is automatically run merely by opening Settings.
+
+### Responses processing tier
+
+**Settings → Models → Processing tier** sets `service_tier` for an OpenAI Responses connection, independently of
+model and reasoning effort. Web and desktop use the same setting; the conversation's model picker is unchanged.
+**Unspecified (server default)** removes the setting and omits the request field. It is not the same as explicitly
+choosing **Standard (default)**. A per-model tier overrides the connection's tier; **Inherit connection** (an absent
+or `null` model option) restores inheritance. Switching models restores that model's override or the connection default.
+Saving affects new conversations only; existing conversations retain their connection snapshot.
+
+For CLI/headless use, set this in `~/.freehand/config.json` for new sessions, or in a session's `config.json` before
+resuming it:
+
+```json
+{
+  "provider": "openai-responses",
+  "service_tier": "priority"
+}
+```
+
+Unset or `null` omits `service_tier`; an explicit value is sent unchanged, including over WebSocket transport.
+Freehand does not change model, effort or authentication, silently downgrade the tier, or retry a rejected tier
+without it. The service decides availability and actual processing; requesting a tier does not guarantee it is used.
+`request_extra` remains Chat Completions only; this setting does not add a tier to Chat or Anthropic requests.
+
+Authentication differences (official documentation checked 2026-12-03; no live inference probe):
+
+- **OpenAI API key:** [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) documents both
+  `priority` and `fast` on supported models, at a per-token premium over Standard. The
+  [Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create) also lists
+  `auto`, `default`, `flex`, `scale` and `ultrafast`; access and availability vary. With no tier supplied, OpenAI uses
+  project defaults, which may themselves enable Fast mode. Its response can report a different actual tier, for
+  example `default` after a service-side downgrade. Freehand's local token-cost estimates are not a tier-aware bill.
+- **ChatGPT sign-in:** uses the same public Responses endpoint but draws on ChatGPT plan usage, not API-key billing.
+  The [plan API requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+  require `store: false` and `stream: true`, and reject fields such as `max_output_tokens`; Freehand preserves these
+  restrictions. They do not list `service_tier` as unsupported, but do not explicitly confirm `priority` availability
+  or its plan-usage treatment either. **Priority on ChatGPT plans is unconfirmed**, not implied by API-key support.
+  Freehand forwards an explicitly chosen tier with either authentication method and surfaces any service rejection;
+  it never falls back to an API key to obtain a tier. Leave it unspecified if unsure.
+- **Compatible Responses services:** support and pricing are defined by that service. Saved tier names not in the
+  dropdown are preserved; Freehand does not maintain a model-specific tier allowlist.
 
 ### Retries and recovery
 
@@ -352,6 +425,10 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
 
+Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
+Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
+hidden temporary file until it exits.
+
 See [Trust and permissions](usage.md#trust-and-permissions).
 
 ### Interface
@@ -375,6 +452,10 @@ created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 ([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
 `pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
 one session only.
+
+`max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions
+(default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn
+numbers and usage totals remain cumulative. `max_cost_usd` still limits the total cost of the session.
 
 ## Environment variables
 

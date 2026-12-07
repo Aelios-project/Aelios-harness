@@ -1,8 +1,9 @@
 {
   "name": "freehand-desktop",
   "productName": "Freehand",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
+  "homepage": "https://github.com/microsoft/FreeHand",
   "license": "MIT",
   "private": true,
   "main": "main.js",
@@ -12,11 +13,13 @@
     "app": "npm run bundle:cli && node scripts/dev-app.js",
     "dist": "npm run bundle:cli && electron-builder",
     "bundle:cli": "sh scripts/bundle-cli.sh",
-    "test:build-deps": "node ../tests/desktop_build_dependencies.js"
+    "test:build-deps": "node ../tests/desktop_build_dependencies.js",
+    "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js"
   },
   "devDependencies": {
     "electron": "^45.0.0",
-    "electron-builder": "^26.0.0"
+    "electron-builder": "^26.0.0",
+    "js-yaml": "^4.3.2"
   },
   "build": {
     "appId": "com.microsoft.freehand",
@@ -30,7 +33,8 @@
       "notice.html",
       "notice-preload.js",
       "notice-sound.js",
-      "build/icon-mac.png"
+      "build/icon-mac.png",
+      "updates.js"
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
@@ -46,9 +50,11 @@
     "linux": {
       "icon": "build/icon.png",
       "category": "Development",
+      "maintainer": "Microsoft Corporation",
       "target": [
         "AppImage",
-        "deb"
+        "deb",
+        "rpm"
       ]
     },
     "extraResources": [
@@ -65,12 +71,14 @@
         "provider": "github",
         "owner": "microsoft",
         "repo": "FreeHand",
-        "releaseType": "draft"
+        "releaseType": "draft",
+        "channel": "latest"
       }
     ]
   },
   "dependencies": {
-    "electron-updater": "^6.6.2"
+    "electron-updater": "^6.6.2",
+    "semver": "^7.8.6"
   },
   "author": "Microsoft Corporation",
   "overrides": {
@@ -79,5 +87,7 @@
   },
   "engines": {
     "node": ">=22.12.0"
-  }
+  },
+  "freehandUpdateChannel": "preview",
+  "freehandMacSigned": false
 }

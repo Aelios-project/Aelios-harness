@@ -8,6 +8,7 @@ kept (and used) while it is working, so an update never cuts a running turn.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import subprocess
@@ -68,7 +69,7 @@ def ping(state: dict[str, Any]) -> dict[str, Any] | None:
     """The running server's answer (its build, whether it works), or None when nothing answers there."""
     try:
         return _call(state, "/api/ping")
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
         return None
 
 
@@ -84,9 +85,15 @@ def ensure(cwd: Path) -> dict[str, Any]:
             return {"url": state["url"], "version": __version__, "reused": True, "stale": False}
         if answer.get("busy"):
             return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
+        # Older servers can exit before the shutdown response finishes arriving.
         try:                                              # idle and out of date: replaced
             _call(state, "/api/shutdown", {})
-        except (OSError, ValueError, urllib.error.URLError):
+        except urllib.error.HTTPError as exc:
+            if exc.code != 409:
+                raise
+            # A task started after the ping: keep tracking this server rather than starting a second one.
+            return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             pass
         end = time.time() + 10
         while time.time() < end and ping(state) is not None:

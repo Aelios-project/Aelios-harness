@@ -353,7 +353,9 @@ def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launch
         chrome_page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Download')"
                          ".click()")
         saved = downloads / "评审稿 (7 pages).pdf"
-        wait_until(saved.is_file, what="PDF download")
+        # Chrome can create the final filename before writing the downloaded bytes.
+        wait_until(lambda: saved.is_file() and saved.stat().st_size == len(b"%PDF-1.4"),
+                   what="complete PDF download")
         assert saved.read_bytes() == b"%PDF-1.4"
         chrome_page.eval("navigator.clipboard.writeText = async text => { window.copiedPath = text; }; "
                          "log.querySelector('.file-more').click()")

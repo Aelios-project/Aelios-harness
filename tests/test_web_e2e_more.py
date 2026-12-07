@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -24,11 +25,8 @@ _type, _press = e2e._type, e2e._press
 
 
 @pytest.fixture()
-def page():
-    chrome = e2e._find_chrome()
-    if not chrome:
-        pytest.skip("Chrome/Chromium not installed")
-    p = e2e.CDPPage(chrome)
+def page(chrome_binary):
+    p = e2e.CDPPage(chrome_binary)
     try:
         yield p
     finally:
@@ -263,7 +261,8 @@ def test_overview_changes_follow_a_running_turn_and_an_undo(tmp_path, isolated_h
         stop(httpd, srv)
 
 
-def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_path, isolated_home, page):
+def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_path, isolated_home, page, monkeypatch):
+    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
     srv = FakeResponses([])
     httpd, hub = serve(tmp_path, srv.url, page)
     pane = "document.querySelector('#dialog .pane')"
@@ -422,9 +421,13 @@ def test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_pa
         doc = page.call("DOM.getDocument")["root"]["nodeId"]
         node = page.call("DOM.querySelector", {"nodeId": doc, "selector": "#file"})["nodeId"]
         page.call("DOM.setFileInputFiles", {"nodeId": node, "files": [str(notes), str(pdf)]})
-        page.wait_for("document.querySelectorAll('#thumbs .file').length === 1")
+        page.wait_for("document.querySelectorAll('#thumbs .file').length === 2")
         page.wait_for("$('toasts').textContent.includes('only images and text files')")
         send(page, "look at this")
+        page.wait_for("$('notice').textContent.includes('Remove or reattach')")
+        assert not srv.requests
+        assert page.eval("input.value") == "look at this"
+        page.eval("$('thumbs').querySelector('.bad button').click(); send()")
         page.wait_for("document.body.innerText.includes('read it')")
     finally:
         stop(httpd, srv)
@@ -747,5 +750,52 @@ def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home
         page.wait_for("document.querySelector('#thumbs img').naturalWidth === 1")
         assert page.eval("view.images[0].data") == data
         assert not page.eval("Boolean(document.querySelector('.note.queued'))")
+    finally:
+        stop(httpd, srv)
+
+
+def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, monkeypatch):
+    # Levels come from the catalog for this service: three, on/off, none at all, or (unknown) every level but off.
+    # A model that does not take the effort set gets the nearest one it does, and the page says so.
+    srv = FakeResponses([])
+    host = urllib.parse.urlparse(srv.url).hostname
+    monkeypatch.setattr("freehand.modelmetadata.bundled_efforts",
+                        lambda: {host: {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}})
+    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"])
+    httpd, hub = serve(tmp_path, srv.url, page)
+    seg = "[...document.querySelectorAll('.pop.models .seg button')].map(b => b.textContent)"
+
+    def pick(model):
+        page.eval("$('model').click()")
+        page.wait_for("Array.isArray(view.models) && view.models.length && document.querySelector('.pop.models')")
+        page.eval(f"[...document.querySelectorAll('.pop.models .model-list button')]"
+                  f".find(b => b.title === '{model}').click()")
+        page.wait_for(f"!document.querySelector('.pop') && $('model').title.startsWith('{model}')")
+
+    def offered(model):
+        page.eval("$('model').click()")
+        page.wait_for("document.querySelector('.pop.models')")
+        shown = page.eval(seg), page.eval("document.querySelector('.pop.models .efforts').textContent")
+        e2e._press(page, "Escape", 27)
+        page.wait_for("!document.querySelector('.pop')")
+        return shown
+
+    try:
+        page.wait_for("Array.isArray(view.models) && view.models.length", timeout=10)
+        page.eval("setEffort('medium')")
+        pick("gpt-sol")
+        assert "reasoning effort Medium → High (gpt-sol takes Low, High, Max)" in page.eval("$('toasts').textContent")
+        assert offered("gpt-sol")[0] == ["Low", "High", "Max"]
+        assert page.eval("$('model').querySelector('.effort').textContent") == "High"
+        pick("gpt-luna")
+        assert offered("gpt-luna")[0] == ["Off", "On"]
+        assert page.eval("$('model').querySelector('.effort').textContent") == "On"
+        pick("gpt-fixed")
+        buttons, text = offered("gpt-fixed")
+        assert buttons == [] and "Set by the model" in text
+        assert page.eval("$('model').querySelector('.effort')") is None
+        pick("gpt-other")
+        assert offered("gpt-other")[0] == ["Low", "Medium", "High", "Extra high", "Max"]
+        assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)

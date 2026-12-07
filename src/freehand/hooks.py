@@ -10,11 +10,13 @@ Hooks let the person wire notifications, audit logs or policy checks without cha
 
 Each hook receives a JSON event object on stdin. A non-zero exit from `pre_bash` blocks the command and returns its
 stderr (or stdout) to the model as the refusal reason; other hooks are observational and never fail a turn.
+Freehand waits for the hook command itself; processes it starts in the background keep running after it exits.
 """
 from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,19 @@ def configured(event: str) -> list[dict[str, Any]]:
     return out
 
 
+def _hook_reason(stderr: Any, stdout: Any) -> str:
+    """The refusal reason from a non-zero hook: stderr if it has anything, else stdout (at most 64 KiB each)."""
+    for stream in (stderr, stdout):
+        try:
+            stream.seek(0)
+            text = stream.read(64 * 1024).decode("utf-8", "replace").strip()
+        except OSError:
+            text = ""
+        if text:
+            return text[:1000]
+    return ""
+
+
 def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, blocking: bool = False) -> str | None:
     """Run all configured hooks for *event*. When *blocking* is True, the first non-zero exit returns its reason."""
     specs = configured(event)
@@ -56,11 +71,19 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
         return None
     body = (json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
     for spec in specs:
+        # Files, not pipes: run() waits for EOF on captured pipes, which a background process the hook started
+        # keeps open long after the hook itself exited, so the hook would be waited on until its timeout.
         try:
-            done = subprocess.run(
-                spec["command"], shell=True, input=body, capture_output=True,
-                timeout=spec["timeout_s"], cwd=str(cwd) if cwd and cwd.is_dir() else None,
-            )
+            with tempfile.TemporaryFile() as stdin, \
+                    tempfile.TemporaryFile() as stdout, \
+                    tempfile.TemporaryFile() as stderr:
+                stdin.write(body)
+                stdin.seek(0)
+                done = subprocess.run(
+                    spec["command"], shell=True, stdin=stdin, stdout=stdout, stderr=stderr,
+                    timeout=spec["timeout_s"], cwd=str(cwd) if cwd and cwd.is_dir() else None,
+                )
+                reason = _hook_reason(stderr, stdout) if blocking and done.returncode != 0 else ""
         except subprocess.TimeoutExpired:
             if blocking:
                 return f"hook timed out after {spec['timeout_s']:g}s"
@@ -70,8 +93,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 return f"hook could not run ({exc})"
             continue
         if blocking and done.returncode != 0:
-            msg = (done.stderr or done.stdout).decode("utf-8", "replace").strip()
-            return msg[:1000] if msg else f"hook exited with status {done.returncode}"
+            return reason or f"hook exited with status {done.returncode}"
     return None
 
 

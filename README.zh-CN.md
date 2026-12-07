@@ -22,6 +22,10 @@
 > 🧭 **Freehand 属于 AgentOpt 系列**，覆盖智能体系统的各个部分：[SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**。详见 [AgentOpt 系列主页](https://microsoft.github.io/SkillOpt/agentopt/)。
 <!-- agentopt-series-line:end -->
 
+<p align="center">
+  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
+</p>
+
 **一个把决定权交给模型的智能体运行框架（agent harness）。**
 
 Freehand 只给前沿模型三样东西：一段约 200 词的运行环境说明、一个 `bash` 工具，并让它自己管理上下文。我们在
@@ -40,6 +44,10 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 <p align="center">
   <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand 与第一方框架、OpenCode、Pi、DeepSeek Harness 的对比，在 GPT-6-astra 和 Claude Opus 5.5 上对五个基准取平均：平均得分最高（63.2%）、单任务平均成本最低（3.23 美元）、单任务归一化平均耗时最短（31.7 分钟）。">
 </p>
+
+## 动态
+
+- **[2026.12]** 📄 发布 [Freehand 论文](https://arxiv.org/abs/2612.02442)，并在 [PyPI](https://pypi.org/project/freehand-ai/) 开源 `freehand-ai`。
 
 ## 安装
 
@@ -87,8 +95,17 @@ freehand web              # 在浏览器中打开同样的会话
   <sub>桌面应用中的 GPT-6-astra，从启动开始录制，模型工作的 22 秒以 2 倍速播放。</sub>
 </p>
 
-桌面应用是可选的：文件、改动、Git 和终端都在对话旁边，并且与终端版共用同一套会话和设置，在一边开始的会话可以在另一边继续。签名安装包
-暂未发布，需要从源码构建（需要 Node 22.12 及以上，以及按[安装](#安装)装好的 `freehand`）：
+桌面应用是可选的：文件、改动、Git 和终端都在对话旁边，并且与终端版共用同一套会话和设置，在一边开始的会话可以在另一边继续。
+
+[GitHub Releases](https://github.com/microsoft/FreeHand/releases) 已提供未签名预览版安装包（macOS Apple Silicon
+`.dmg`/`.zip` 及 Linux `.AppImage`、`.deb` 与 `.rpm`）。由于正式的 Apple 签名公证安装包暂未发布，macOS 用户下载后请先将
+**Freehand.app** 拖入 **Applications**，首次打开前在终端执行一次以下命令解除隔离属性：
+
+```bash
+xattr -cr /Applications/Freehand.app
+```
+
+也可以从源码构建（需要 Node 22.12 及以上，以及按[安装](#安装)装好的 `freehand`）：
 
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
@@ -119,6 +136,10 @@ https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
 | 用什么工具（执行） | 几十个预设工具 | 一个 `bash` 工具，模型按任务需要自己构造 |
 | 命令执行多久（执行） | 固定的超时和轮询间隔 | 模型为每条命令设定超时，也可以把任务放到后台 |
 | 上下文里留什么（记忆） | 到达固定阈值自动压缩 | 模型在运行时动态管理自己的上下文 |
+
+自动压缩仍作为可选功能保留，默认关闭。如果你更喜欢它，可以在 **Settings → Context** 或 `config.json` 中打开，
+详见 [docs/config.md](docs/config.md#optional-context-compaction)。
+其实现改写自 [pi](https://github.com/badlogic/pi-mono)。
 
 任务开始前，模型看到的只有约 0.35K 个 token 和一个工具。每一轮结束后，模型还能看到自己的用量：上下文大小、token 数
 （含缓存命中部分）、费用和已用时间。

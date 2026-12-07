@@ -21,14 +21,17 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+from freehand import modelmetadata
 from freehand.runtime import auth, handoff, memory, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 from freehand import projects as project_store
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None}
+DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
+                  providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
+TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
 # terminal interface and headless runs keep prompt.md as the paper gives it.
 DISPLAY_NOTE = ("\n## Displaying images\n\n"
@@ -45,10 +48,10 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
                  "next_question", "memory",
-                 "context_window", "max_output_tokens", "model_options")
+                 "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
-                     "max_output_tokens", "model_options")
+                     "max_output_tokens", "model_options", "service_tier")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -84,7 +87,37 @@ SERVICES: dict[str, dict[str, Any]] = {
              "api_base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
     "mistral": {"label": "Mistral", "provider": providers.CHAT, "api_key_env": "MISTRAL_API_KEY",
                 "api_base": "https://api.mistral.ai/v1", "model": "mistral-large-4"},
+    # A Bedrock API key is sent as the Anthropic SDK's key or a bearer token; both routes have no GET /models, and
+    # which models an account may call depends on the account and its region, so the model is only a starting point.
+    "bedrock": {"label": "Amazon Bedrock", "provider": providers.ANTHROPIC, "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
+                "api_base": "https://bedrock-runtime.{region}.amazonaws.com/anthropic", "region": "us-east-1",
+                "model": "global.anthropic.claude-opus-5-5"},
+    "bedrock-openai": {"label": "Bedrock (OpenAI API)", "provider": providers.CHAT,
+                       "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
+                       "api_base": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", "region": "us-east-1",
+                       "model": "openai.gpt-oss-120b-1:0"},
+    # Azure names a model by the deployment the person made of it, so the model is asked for ("deployment") and the
+    # preset's is only the name offered first. Each key variable is the one its vendor's own SDK reads.
+    "azure": {"label": "Azure OpenAI", "provider": providers.RESPONSES, "api_key_env": "AZURE_OPENAI_API_KEY",
+              "api_base": "https://{resource}.openai.azure.com/openai/v1", "model": DEFAULT_MODEL, "deployment": True},
+    "azure-claude": {"label": "Azure Foundry Claude", "provider": providers.ANTHROPIC,
+                     "api_key_env": "ANTHROPIC_FOUNDRY_API_KEY",
+                     "api_base": "https://{resource}.services.ai.azure.com/anthropic", "model": "claude-opus-5-5",
+                     "deployment": True},
+    # Vertex AI signs requests with the person's Google Cloud sign-in instead of a key (auth "google"), in their
+    # project; the global location, which Google recommends for its newest models, so the project is all that is asked
+    "vertex": {"label": "Google Vertex AI", "provider": providers.CHAT, "auth": "google",
+               "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
+               "model": "google/gemini-4-neon"},
+    "vertex-claude": {"label": "Vertex AI Claude", "provider": providers.ANTHROPIC, "auth": "google",
+                      "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global",
+                      "model": "claude-opus-5-5"},
 }
+# What a preset's address leaves open ("{region}"), filled in at sign-in: the pattern a value must match, so that no
+# value can move the address to another host, and how one is described.
+PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name like us-east-1"),
+          "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource"),
+          "project": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"), "a Google Cloud project ID like my-project")}
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
                    "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
@@ -222,18 +255,43 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
+def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
+    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
+    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
+    name = str(model if model is not None else config.get("model") or "")
+    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
+    found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
+    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+
+
+def fit_effort(effort: Any, efforts: list[str]) -> Any:
+    """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
+    if not efforts or effort in efforts:
+        return effort
+    levels = modelmetadata.LEVELS
+    at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
+    choices = [e for e in efforts if e != "none"] or efforts
+    return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
+
+
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Only explicitly configured per-model options override connection defaults."""
+    """Only explicitly configured per-model options override connection defaults. An effort the model does not take
+    becomes the nearest one it does."""
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        return {"context_window": window or context_window(model)}
-    defaults = config.get("model_defaults") or {}
-    changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra")}
-    changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
-    changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-    if not changed.get("context_window"):
-        changed["context_window"] = context_window(model)
+        changed: dict[str, Any] = {"context_window": window or context_window(model)}
+    else:
+        defaults = config.get("model_defaults") or {}
+        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
+        changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
+        changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
+        if not changed.get("context_window"):
+            changed["context_window"] = context_window(model)
+    effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
+    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
+    if fitted != effort:
+        changed["reasoning_effort"] = fitted
     return changed
 
 
@@ -263,6 +321,60 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
         write_settings(data)
 
 
+def service_places(service: str) -> dict[str, str]:
+    """What *service*'s address leaves open, each with the value offered first: a region or a project from the
+    setting the vendor's own tools read, else the preset's; nothing for a resource, whose name only the person
+    knows."""
+    preset = SERVICES.get(service) or {}
+    places = {}
+    for place in re.findall(r"\{(\w+)\}", str(preset.get("api_base") or "")):
+        names = {"region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
+                 "project": ("GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT")}.get(place, ())
+        value = next((os.environ[name].strip() for name in names
+                      if PLACES[place][0].fullmatch(os.environ.get(name, "").strip())), "")
+        places[place] = value or str(preset.get(place) or "")
+    return places
+
+
+def place_problem(place: str, value: str) -> str | None:
+    """What is wrong with *value* for an address's *place*, in words for the person; None when nothing is."""
+    pattern, what = PLACES[place]
+    if not value:
+        return f"Enter {what}."
+    return None if pattern.fullmatch(value) else f"{value!r} is not {what}."
+
+
+def service_settings(service: str, places: dict[str, str] | None = None, model: str | None = None) -> dict[str, Any]:
+    """What a key service sets besides its provider: its address (with *places* filled in), the variable its key is
+    saved under and its model (*model*, an Azure deployment's name, else the preset's). Nothing for the two whose
+    provider is the service. ValueError when a place is missing or malformed."""
+    preset = SERVICES.get(service) or {}
+    if not preset.get("api_base"):
+        return {}
+    base = str(preset["api_base"])
+    for place, offered in service_places(service).items():
+        value = str((places or {}).get(place) or offered).strip()
+        problem = place_problem(place, value)
+        if problem:
+            raise ValueError(problem)
+        base = base.replace("{" + place + "}", value)
+    return {"api_base": base, **{k: preset[k] for k in ("api_key_env", "model", "auth") if k in preset},
+            **({"model": model} if model else {})}
+
+
+def service_of(provider: str, api_base: str) -> str | None:
+    """The preset an address belongs to, in whichever region it names; None for an address of the person's own."""
+    base = str(api_base or "").rstrip("/")
+    for name, spec in SERVICES.items():
+        own = str(spec.get("api_base") or providers.get(spec["provider"]).api_base).rstrip("/")
+        pattern = re.escape(own)
+        for place, (allowed, _) in PLACES.items():
+            pattern = pattern.replace(re.escape("{" + place + "}"), allowed.pattern)
+        if spec["provider"] == provider and re.fullmatch(pattern, base):
+            return name
+    return None
+
+
 def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list[str]:
     """Make *name* the provider of new sessions (with optional preset keys like api_base / api_key_env / model).
     Prior connections are retained as profiles; removed active keys are returned for the CLI notice."""
@@ -279,8 +391,15 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
+    if name == providers.COPILOT:
+        from freehand.runtime import copilot
+        if not copilot.available():
+            return copilot.INSTALL
+        return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
     env = str(cfg.get("api_key_env") or prov.api_key_env)
+    if mode == "google":
+        return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
@@ -308,14 +427,16 @@ def models_cache() -> dict[str, Any]:
         return {}
 
 
-def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES) -> list[dict[str, Any]]:
+def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
+                   timeout: float = 60) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
     if provider == providers.ANTHROPIC:
-        client = providers.anthropic_client(token, api_base, max_retries=1)
-        models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
-                   "visibility": "list"} for m in client.models.list()]
+        with providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout) as client:
+            # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
+            models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
+                       "visibility": "list"} for m in client.models.list(limit=1000).data]
     else:
-        data = auth.get_json(f"{api_base.rstrip('/')}/models", token)
+        data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
         models = data.get("models") or [
             {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
              "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
@@ -323,7 +444,8 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():
-        known = models_cache().get("models") or {}         # one cache for every provider: keep the others' entries
+        previous = models_cache()
+        known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
         for m in models:
             if not m.get("slug"):
                 continue
@@ -332,13 +454,16 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
         cache = {"fetched": time.time(), "models": known}
+        if previous.get("efforts"):                  # synced from the catalog, which a service's list does not carry
+            cache["efforts"] = previous["efforts"]
         _atomic_write_json(auth.home() / "models.json", cache)
     return models
 
 
 def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     """Sync model context windows and per-token pricing from an external JSON catalog (default: models.dev/api.json)
-    into models.json. Returns how many model entries were updated; returns 0 if catalog sync is disabled."""
+    into models.json, including output limits and capabilities. Returns the number of updated model entries;
+    returns 0 if catalog sync is disabled."""
     settings = load_settings()
     target = url if url is not None else settings.get("model_catalog_url", DEFAULT_CATALOG_URL)
     if not target:
@@ -346,7 +471,8 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     raw = auth.get_json(str(target), timeout=timeout)
     if not isinstance(raw, dict):
         return 0
-    updates: dict[str, dict[str, Any]] = {}
+    updates: dict[str, dict[str, Any]] = modelmetadata.build(raw)
+    efforts = modelmetadata.build_efforts(raw)
     for prov in raw.values():
         models = prov.get("models") if isinstance(prov, dict) else None
         if not isinstance(models, dict):
@@ -357,9 +483,6 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
             entry: dict[str, Any] = {}
             if info.get("name"):
                 entry["display_name"] = str(info["name"])
-            ctx = (info.get("limit") or {}).get("context") if isinstance(info.get("limit"), dict) else None
-            if isinstance(ctx, (int, float)) and ctx > 0:
-                entry["context_window"] = int(ctx)
             cost = info.get("cost") if isinstance(info.get("cost"), dict) else None
             if cost and isinstance(cost.get("input"), (int, float)) and isinstance(cost.get("output"), (int, float)):
                 inp = float(cost["input"]) / 1e6
@@ -370,7 +493,7 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
                 entry["pricing"] = {"input": inp, "cached_input": cr, "cache_write": cw, "output": out}
             if entry:
                 for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
-                    updates[key] = entry
+                    updates.setdefault(key, {}).update(entry)
     if not updates:
         return 0
     with _settings_lock():
@@ -380,7 +503,8 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
             known[slug] = {**prev, **entry}
         _atomic_write_json(auth.home() / "models.json", {"fetched": time.time(), "catalog_synced": time.time(),
-                                                          "models": known})
+                                                          "models": known,
+                                                          "efforts": efforts or cache.get("efforts") or {}})
     return len(updates)
 
 
@@ -388,11 +512,23 @@ def models_stale() -> bool:
     return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
 
 
-def context_window(model: str) -> int | None:
-    cached = (models_cache().get("models") or {}).get(model) or {}
+def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
+    known = (models_cache().get("models") or {}) if cache is None else cache
+    cached = modelmetadata.clean(known.get(model))
     bm = base_model(model)
     return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
-            or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower()))
+            or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
+            or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
+
+
+def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[str, Any]:
+    known = (models_cache().get("models") or {}) if cache is None else cache
+    metadata = modelmetadata.lookup(model) or modelmetadata.lookup(base_model(model))
+    metadata.update(modelmetadata.clean(known.get(model)))
+    window = context_window(model, cache=known)
+    if window:
+        metadata["context_window"] = window
+    return modelmetadata.clean(metadata)
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
@@ -441,7 +577,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens", "request_extra")}
+                                ("reasoning_effort", "context_window", "max_output_tokens",
+                                 "request_extra", "service_tier")}
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
@@ -466,6 +603,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         explicit_scope = (overrides or {}).get("project_scope")
         config["project_scope"] = (explicit_scope.strip() if isinstance(explicit_scope, str)
                                    and explicit_scope.strip() else "global")
+    config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     return config
 
 
@@ -525,9 +663,13 @@ def info(d: Path) -> dict[str, Any]:
         data = json.loads((d / "session.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     try:
         meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
         meta = {}
     data["turns"] = meta.get("turn", 0)
     data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
@@ -545,19 +687,32 @@ def info(d: Path) -> dict[str, Any]:
     return data
 
 
+def _transcript_items(d: Path) -> list[dict[str, Any]]:
+    """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
+    try:
+        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        return []
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict)]
+
+
 def first_user_text(d: Path) -> str:
     """The person's first words in the session, without the context block that precedes them."""
-    try:
-        items = json.loads((d / "transcript.json").read_text(encoding="utf-8"))["items"]
-    except (FileNotFoundError, ValueError, KeyError):
-        return ""
-    for it in items:
+    for it in _transcript_items(d):
         if it.get("role") == "user":
             content = it.get("content") or []
             # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
-            text = content if isinstance(content, str) else "".join(
-                c.get("text", "") for c in content if isinstance(c, dict))
-            return clip_title(text.rsplit("</context>", 1)[-1].strip().splitlines()[0]) if text.strip() else ""
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+            else:
+                text = ""
+            text = text.rsplit("</context>", 1)[-1].strip()
+            return clip_title(text.splitlines()[0]) if text else ""
     return ""
 
 
@@ -599,10 +754,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 
     from freehand.runtime.agent import Agent
     if items is None:
-        try:
-            items = json.loads((d / "transcript.json").read_text(encoding="utf-8"))["items"]
-        except (FileNotFoundError, ValueError, KeyError):
-            items = []
+        items = _transcript_items(d)
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
@@ -629,10 +781,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             messages = []
-    (new / "messages.json").write_text(json.dumps(messages, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
-    (new / ".state" / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
     copy.log_to_stderr = False
     copy.start()
@@ -648,20 +800,26 @@ def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
     import fcntl
+    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
+    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
+    (d / ".state").mkdir(exist_ok=True)
+    with open(d / ".state" / "session.lock", "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                               "first") from None
+        return _move_to_trash(d)
+
+
+def _move_to_trash(d: Path) -> Path:
     import shutil
-    lock = d / ".state" / "session.lock"
-    if lock.exists():
-        with open(lock, "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                                   "first") from None
-            fcntl.flock(f, fcntl.LOCK_UN)
     target = auth.home() / "trash" / d.name
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         target = target.with_name(f"{d.name}-{int(time.time())}")
+    # Write the timestamp before the session becomes visible to gc.
+    (d / TRASHED_AT).touch()
     shutil.move(str(d), str(target))
     return target
 
@@ -670,7 +828,7 @@ def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["title"] = title
-    path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(path, data)
 
 
 TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "
@@ -743,6 +901,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
            f"Freehand session `{d.name}` · {s.get('cwd')} · {cfg.get('provider', 'openai-responses')} "
            f"{cfg.get('model')} · started {s.get('created')}", ""]
     fence = "````"
+    open_console = False
     from freehand import export
     known = export._known_calls(d)
     try:
@@ -755,6 +914,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         except ValueError:
             continue
         kind = ev.get("kind")
+        if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
+            out += [fence, ""]
+            open_console = False
         if kind == "user" and not ev.get("context_only"):
             text = export.user_text(str(ev.get("text", "")))
             out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
@@ -766,6 +928,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
                 out += [f"{fence}console", f"$ {args.get('command', '')}"]
+                open_console = True
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
@@ -773,6 +936,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "tool_result" and ev.get("tool") == "bash":
+            if not open_console:
+                out += [f"{fence}console"]
             text = ""
             try:
                 text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
@@ -783,6 +948,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
             out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
+            open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from freehand.ui import viewed_note
             out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
@@ -793,6 +959,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += [f"> ↺ {who} the context: {note}", ""]
         elif kind == "interrupt":
             out += ["> ⏹ interrupted", ""]
+    if open_console:
+        out += [fence, ""]
     m = meta
     if m:
         cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0
@@ -925,12 +1093,18 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
                 continue
             name = meta.get("name") or f.parent.name
             found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f)}
+                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
     return list(found.values())
 
 
+def _model_invocation(value: str | None) -> bool:
+    """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
+    frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
+    return (value or "").strip().lower() not in ("true", "yes", "1")
+
+
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
-                  project_id: str | None = None,
+                  mcp_names: list[str] | None = None, project_id: str | None = None,
                   project_record: dict[str, Any] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
@@ -952,13 +1126,13 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
     if record:
         parts.append(project_store.context_section(record, max_chars))
-    listed = skills(cwd, project)
+    listed = [s for s in skills(cwd, project) if s["model_invocation"]]
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
     from freehand import mcp
-    names = list(mcp.servers(load_settings()))
+    names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"

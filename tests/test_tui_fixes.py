@@ -469,7 +469,7 @@ def test_theme_auto_asks_the_terminal_at_every_start(tmp_path, monkeypatch):
     srv, drv = started(tmp_path, [])
     try:
         drv.send("/theme auto\r")
-        said(drv, "Theme: auto (light)")
+        said(drv, "Theme: auto")
         assert session.load_settings()["theme"] == "auto" and drv.app.renderer.theme == "light"
         drv.quit()
     finally:

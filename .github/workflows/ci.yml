@@ -9,9 +9,59 @@ on:
 permissions:
   contents: read
 
+# A release caller has a separate group and must not be cancelled by an ordinary PR/main build.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow == 'CI') }}
+
 jobs:
-  test:
-    timeout-minutes: 45
+  scope:
+    name: Change scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - id: scope
+        run: python .github/scripts/ci.py scope
+
+  quality:
+    name: Quick checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked --extra dev --python 3.10
+      - run: uv run --no-sync pyflakes src tests .github/scripts
+      - name: Check JS syntax
+        run: for file in desktop/*.js src/freehand/web/*.js; do node --check "$file"; done
+      - name: Validate workflow syntax and expressions
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color -shellcheck= -pyflakes= "$GITHUB_WORKSPACE"/.github/workflows/*.yml
+      - name: Check CI contracts and documentation assets
+        run: uv run --no-sync pytest -q tests/test_ci.py tests/test_release_workflows.py tests/test_brand_assets.py
+      - name: Build wheel and source distribution
+        run: uv build
+
+  core:
+    name: Core (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -25,20 +75,29 @@ jobs:
           node-version: "22"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --extra dev --python ${{ matrix.python }}
-      - name: Install MathML font on Linux
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-lmodern
-      - run: uv run --no-sync pyflakes src tests
-      - name: Check JS syntax
-        run: for file in desktop/*.js src/freehand/web/*.js; do node --check "$file"; done
-      - run: uv run --no-sync pytest -q
-      - name: Build wheel check
-        if: runner.os == 'Linux' && matrix.python == '3.10'
-        run: uv build
+      - run: >-
+          uv run --no-sync python .github/scripts/ci.py parallel --shards 3 --
+          uv run --no-sync pytest -q --suite=core
+          --durations=20 --junitxml=test-results/core-shard-{shard}.xml -o faulthandler_timeout=120
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: core-${{ matrix.os }}-${{ matrix.python }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
 
-  ui:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  browser:
+    name: Browser (${{ matrix.os }}, shard ${{ matrix.shard }}/3)
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -51,28 +110,36 @@ jobs:
           chrome-version: stable
           install-dependencies: true
       - run: uv sync --locked --extra dev --python 3.10
-      - name: Install MathML font
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-lmodern
-      - name: Daily journeys, browser interactions and desktop contracts
+      - name: Preserve the macOS Chrome application bundle
         env:
-          FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          FREEHAND_UI_ARTIFACTS: ui-artifacts/failures
-          FREEHAND_UI_SCREENSHOTS: ui-artifacts/screenshots
+          CHROME_BINARY: ${{ steps.chrome.outputs.chrome-path }}
+        run: uv run --no-sync python .github/scripts/ci.py chrome
+      - name: Verify browser startup and communication
+        run: uv run --no-sync pytest -q tests/test_browser_driver.py -k browser_connects --require-browser
+      - name: Install MathML font on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-lmodern
+      - name: Browser interactions and journeys
+        env:
+          FREEHAND_UI_ARTIFACTS: test-results/failures
+          FREEHAND_UI_SCREENSHOTS: test-results/screenshots
         run: >-
-          uv run --no-sync pytest --require-browser -q
-          tests/test_browser_harness.py tests/test_web_*.py tests/test_desktop_*.py
-          --junitxml=ui-artifacts/results.xml
+          uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
+          --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: ui-test-results
-          path: ui-artifacts/
+          name: browser-${{ matrix.os }}-${{ matrix.shard }}
+          path: test-results/
           if-no-files-found: warn
           retention-days: 7
 
   # The runtime is copied into benchmark containers that may only have Python 3.9 and no packages.
   runtime-python39:
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -83,13 +150,18 @@ jobs:
           print('runtime imports on', sys.version.split()[0])"
 
   install-script:
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
       - run: ~/.local/bin/freehand --version
 
   desktop-dependencies:
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
@@ -101,7 +173,22 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci
         working-directory: desktop
-      - run: npm audit --audit-level=moderate
+      - run: python3 ../.github/scripts/npm_audit.py
         working-directory: desktop
       - run: npm run test:build-deps
         working-directory: desktop
+      - run: npm run test:updates
+        working-directory: desktop
+
+  result:
+    name: CI result
+    if: always()
+    needs: [scope, quality, core, browser, runtime-python39, install-script, desktop-dependencies]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Require every applicable check to succeed
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python .github/scripts/ci.py result

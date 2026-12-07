@@ -22,6 +22,10 @@
 > 🧭 **Freehand fait partie de la série AgentOpt**, qui couvre chaque partie d’un système d’agents : [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. Voir la [page de la série AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
 
+<p align="center">
+  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
+</p>
+
 **Un harnais d'agent (agent harness) qui laisse les décisions au modèle.**
 
 Freehand donne à un modèle de pointe une description de son environnement d'exécution d'environ 200 mots, un seul outil
@@ -44,6 +48,10 @@ modifications](CHANGELOG.md)
 <p align="center">
   <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand face aux harnais officiels, à OpenCode, à Pi et à DeepSeek Harness, en moyenne sur cinq benchmarks avec GPT-6-astra et Claude Opus 5.5 : meilleur score moyen (63.2%), coût moyen par tâche le plus bas ($3.23) et temps moyen normalisé par tâche le plus court (31.7 minutes).">
 </p>
+
+## Actualités
+
+- **[2026.12]** 📄 Publication de [l'article Freehand](https://arxiv.org/abs/2612.02442) et mise en open source de `freehand-ai` sur [PyPI](https://pypi.org/project/freehand-ai/).
 
 ## Installation
 
@@ -94,8 +102,18 @@ Toutes les commandes, touches, commandes slash et paramètres sont décrits dans
 </p>
 
 L'application de bureau est facultative : les fichiers, les modifications, Git et un terminal sont affichés à côté de
-la conversation, et elle partage ses sessions et ses paramètres avec le terminal. Les programmes d'installation signés
-ne sont pas encore publiés ; compilez-la donc à partir des sources (Node 22.12 ou version ultérieure, et `freehand`
+la conversation, et elle partage ses sessions et ses paramètres avec le terminal.
+
+Des installeurs d'aperçu non signés (macOS Apple Silicon `.dmg`/`.zip` et Linux `.AppImage`, `.deb` et `.rpm`) sont
+disponibles sur [GitHub Releases](https://github.com/microsoft/FreeHand/releases). Les versions macOS signées et
+notariées n'étant pas encore publiées, glissez **Freehand.app** dans **Applications** puis supprimez une fois
+l'attribut de quarantaine avant le premier lancement :
+
+```bash
+xattr -cr /Applications/Freehand.app
+```
+
+Vous pouvez aussi la compiler à partir des sources (Node 22.12 ou version ultérieure, et `freehand`
 installé comme indiqué dans [Installation](#installation)) :
 
 ```bash
@@ -130,6 +148,11 @@ décider de tout le reste.**
 | Quels outils utiliser (exécution) | des dizaines d'outils conçus à l'avance | un seul outil `bash`, à partir duquel le modèle construit ce dont la tâche a besoin |
 | Durée d'exécution d'une commande (exécution) | délais d'expiration et intervalles d'interrogation fixes | le modèle fixe le délai d'expiration de chaque commande et peut lancer des tâches en mode détaché |
 | Ce qui reste dans le contexte (mémoire) | compactage automatique à seuil fixe | le modèle gère son propre contexte pendant l'exécution |
+
+Le compactage automatique reste disponible en option et est désactivé par défaut. Si vous le préférez,
+activez-le dans **Settings → Context** ou dans `config.json` ;
+voir [docs/config.md](docs/config.md#optional-context-compaction).
+Son implémentation est adaptée de [pi](https://github.com/badlogic/pi-mono).
 
 Avant le début de la tâche, le modèle voit environ 0.35K jetons et un seul outil. Après chaque tour, il voit aussi son
 propre compteur : taille du contexte, jetons (avec la part mise en cache), coût et temps écoulé.

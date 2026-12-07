@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import secrets
@@ -191,7 +192,7 @@ class Store:
                 if fcntl:
                     fcntl.flock(f, fcntl.LOCK_UN)
 
-    def access_token(self, force_refresh: bool = False) -> str:
+    def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""
         acct = self.active()
         if not acct or not acct.get("refresh_token"):
@@ -210,7 +211,8 @@ class Store:
             try:
                 token = post_form(f"{auth_base()}/api/accounts/oauth/token", {
                     "grant_type": "refresh_token", "client_id": acct["client_id"],
-                    "refresh_token": acct["refresh_token"], "resource": RESOURCE})   # no scope: keep the grant
+                    "refresh_token": acct["refresh_token"], "resource": RESOURCE},
+                    timeout=timeout)                # no scope: keep the grant
             except urllib.error.HTTPError as exc:
                 code = error_code(exc.read().decode("utf-8", "replace"))
                 if code in TERMINAL_REFRESH_ERRORS:
@@ -413,11 +415,84 @@ def logout(store: Store) -> bool:
     return revoked
 
 
-def list_models(token: str, api_base: str = RESOURCE) -> list[dict[str, Any]]:
+def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> list[dict[str, Any]]:
     """Models this credential may use, in the server's order. Plan sign-in returns {"models": [...]} with slug,
     display_name and visibility (show only "list"); an API key returns the standard {"data": [{"id": ...}]}."""
-    data = get_json(f"{api_base.rstrip('/')}/models", token)
+    data = get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
     if isinstance(data.get("models"), list):
         return [{"slug": m.get("slug"), "name": m.get("display_name") or m.get("slug")}
                 for m in data["models"] if m.get("visibility", "list") == "list" and m.get("slug")]
     return [{"slug": m.get("id"), "name": m.get("id")} for m in data.get("data") or [] if m.get("id")]
+
+
+# ---- Google Cloud (Vertex AI) -------------------------------------------------------------------------------------- #
+# Vertex AI takes no API key: requests carry an access token from the person's Google sign-in (Application Default
+# Credentials: `gcloud auth application-default login`, a service account's file, or the metadata server of a Google
+# machine). Google's own library reads and refreshes it; it is an optional dependency, imported only here, so that
+# this module still imports with nothing but the standard library.
+GOOGLE_INSTALL = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'"
+GOOGLE_LOGIN = "Not signed in to Google Cloud. Run `gcloud auth application-default login`."
+GOOGLE_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
+_google: dict[str, Any] = {}
+_google_lock = threading.Lock()
+
+
+def google_credentials_file() -> Path | None:
+    """Where Application Default Credentials are kept on this machine, when they are; None on a Google machine that
+    has only its metadata server."""
+    named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if named:
+        return Path(named).expanduser()
+    if os.name == "nt":
+        root = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "gcloud"
+    else:
+        root = Path(os.environ.get("CLOUDSDK_CONFIG") or Path.home() / ".config" / "gcloud")
+    found = root / "application_default_credentials.json"
+    return found if found.is_file() else None
+
+
+def google_installed() -> bool:
+    """Whether Google's sign-in library is there to import (`freehand-ai[vertex]`), without importing it."""
+    try:
+        return importlib.util.find_spec("google.auth") is not None
+    except (ImportError, ValueError):       # no "google" package at all, or one without a spec
+        return False
+
+
+def google_problem() -> str | None:
+    """Why there is no Google sign-in to use, in words for the person; None when there seems to be one. Reads files
+    only: whether the sign-in still works is learned when a token is asked for."""
+    if not google_installed():
+        return GOOGLE_INSTALL
+    if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") and not google_credentials_file().is_file():
+        return f"GOOGLE_APPLICATION_CREDENTIALS names {google_credentials_file()}, which does not exist."
+    return None if google_credentials_file() else GOOGLE_LOGIN
+
+
+def google_token(force_refresh: bool = False) -> str:
+    """An access token from the Google sign-in, refreshed when it is about to expire (they last an hour) or when
+    *force_refresh* (the service refused the last one). NeedLogin when there is none to use; AuthError when Google
+    could not be reached, which is worth retrying."""
+    try:
+        import google.auth
+        import google.auth.exceptions
+        import google.auth.transport.requests
+    except ImportError:
+        raise NeedLogin(GOOGLE_INSTALL) from None
+    with _google_lock:
+        try:
+            creds = _google.get("credentials")
+            if creds is None:
+                creds, _ = google.auth.default(scopes=list(GOOGLE_SCOPES))
+                _google["credentials"] = creds
+            if force_refresh or not creds.valid or not creds.token:
+                creds.refresh(google.auth.transport.requests.Request())
+        except google.auth.exceptions.DefaultCredentialsError:
+            raise NeedLogin(GOOGLE_LOGIN) from None
+        except google.auth.exceptions.RefreshError as exc:
+            _google.clear()                 # a revoked or expired sign-in: read it again once the person renews it
+            raise NeedLogin(f"The Google sign-in could not be refreshed ({exc}). Run "
+                            "`gcloud auth application-default login`.") from None
+        except google.auth.exceptions.TransportError as exc:
+            raise AuthError(f"Google's sign-in service could not be reached: {exc}") from None
+        return str(creds.token)

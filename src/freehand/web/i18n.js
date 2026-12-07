@@ -49,7 +49,9 @@
     "Skills": "技能", "About": "关于", "Close": "关闭", "Cancel": "取消", "OK": "确定", "Save": "保存",
     "Remove": "移除", "Delete": "删除", "Replace": "替换", "Continue": "继续", "Open": "打开",
     "Copy path": "复制路径", "Refresh": "刷新", "Copy": "复制", "Download": "下载", "Preview": "预览",
-    "Open in app": "用应用打开", "File preview": "文件预览", "Rendered": "渲染", "Source": "源文本",
+    "Open in app": "用应用打开", "File preview": "文件预览", "Rendered": "预览", "Source": "源码",
+    "Show in Finder": "在 Finder 中显示", "Show in folder": "显示所在文件夹",
+    "Show rendered HTML": "显示 HTML 渲染结果", "Show HTML source": "显示 HTML 源码",
     "Show rendered Markdown": "显示 Markdown 渲染结果", "Show Markdown source": "显示 Markdown 源码",
     "No project": "无项目", "New session": "新建会话", "New conversation": "新建会话", "Projects": "项目",
     "Conversations": "会话", "Go anywhere": "快速跳转", "Search sessions": "搜索会话", "Quick switcher": "快速切换",
@@ -131,6 +133,11 @@
     "Appearance": "外观",
     "Check": "检查",
     "None yet.": "暂无。",
+    "File path copied": "已复制文件路径",
+    "This document type has no inline preview. Download it or open it with an app instead.":
+      "暂不支持预览此类文件，可以下载或使用默认应用打开。",
+    "This is a binary file or not UTF-8 text. Download it or open it with an app instead.":
+      "此文件是二进制文件或不是 UTF-8 文本，可以下载后查看。",
     "Preview in sidebar": "在侧栏预览", "Browse files": "浏览文件", "Preview unavailable": "暂时无法预览",
     "Previewed files": "已打开的文件",
     "Show PDF controls": "显示 PDF 工具栏", "Hide PDF controls": "隐藏 PDF 工具栏",
@@ -226,6 +233,13 @@
   };
   // strings with a number or a name in them
   const patterns = [
+    [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
+      + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
+      + "No files were changed; checkpoints were kept\\. "
+      + "Restore other files individually or use Git for this repository\\.$"),
+    "无法还原文件：此操作会影响内嵌 Git 仓库「$1」。检查点未备份该仓库的文件和历史。"
+      + "未改动任何文件，检查点已保留。请单独还原其他文件，或使用 Git 处理此仓库。"],
+    [/^Read only · (.+)$/, "只读 · $1"],
     [/^Retrying in (\d+)s$/, "$1 秒后重试"],
     [/^Reconnecting (\d+\/\d+)$/, "正在重新连接 $1"],
     [/^Retrying request (\d+\/\d+)$/, "正在重试请求 $1"],
@@ -256,6 +270,9 @@
     "The model works on this session elsewhere; send once it is done": "模型正在别处处理此会话，完成后再发送",
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
     "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
+    "Other connections' models": "其他连接的模型",
+    "This connection lists no models.": "该连接没有提供模型列表。",
+    "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
       "该服务没有提供模型列表。输入模型名称即可使用。",
     "Kept in auth.json in Freehand's home, readable by your account only. A key is never shown again once saved.":
@@ -351,6 +368,9 @@
     "This waits until the model is done": "请等模型完成当前工作", "Open a session to use this file.": "请先打开一个会话再使用此文件。",
     "Still stopping — try again in a moment": "仍在停止中，请稍后再试",
     "Wait for the attached files to finish reading": "请等待附件读取完成",
+    "Some attachments could not be added. Remove or reattach the failed files before sending.":
+      "部分附件添加失败。请先移除或重新添加失败的文件，再发送消息。",
+    "Requires a local file path": "需要本地文件路径",
     "Paths inserted only — file contents are not attached": "仅插入了路径，文件内容没有作为附件",
     "This is the folder Freehand was opened in: it stays": "这是 Freehand 启动时所在的文件夹，会一直保留",
     "This session was deleted (moved to Freehand's trash folder)": "该会话已删除（已移入 Freehand 的废纸篓）",
@@ -473,11 +493,17 @@
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
   });
   patterns.push(
+    [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
+    [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
     [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
+    // a picker group pick, with the connection's name and the model both captured
+    [/^New conversations will use (.+) with (.+)$/, "新会话将使用 $1 的 $2"],
+    [/^Saved (.+) as (.+)'s default; new conversations will use (.+)$/,
+      "$1 已保存为 $2 的默认模型；新会话将使用 $3"],
     [/^New conversations will use (.+)$/, "新会话将使用 $1"], [/^Paste ([A-Z][A-Z0-9_]*)…$/, "粘贴 $1…"],
     [/^(.+) saved; new conversations will use it$/, "$1 已保存，新会话将使用它"],
     [/^Remove (.+)\?$/, "移除 $1？"], [/^(.+) removed$/, "已移除 $1"], [/^(.+) added$/, "已添加 $1"],
@@ -494,7 +520,7 @@
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   function update() {

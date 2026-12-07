@@ -21,7 +21,7 @@ const { createNotices } = require("./notice");
 const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
-let serviceBin = null, restarting = null;
+let serviceBin = null, restarting = null, serviceStale = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
 
@@ -87,7 +87,7 @@ const selectedFolder = () => {
 const lastFolder = () => selectedFolder() || os.homedir();
 const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) remember({ folder }); };
 
-// Resolves to the page's address: the background server's, started when there is none.
+// Resolves to the page's address and whether a busy older build is still serving it.
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
@@ -100,10 +100,11 @@ function startServer(bin) {
     run.on("exit", (code) => {
       clearTimeout(timer);
       try {
-        const url = new URL(JSON.parse(out.split("\n")[0]).url);
+        const server = JSON.parse(out.split("\n")[0]);
+        const url = new URL(server.url);
         if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.searchParams.get("token"))
           throw new Error("The CLI returned an invalid local service address.");
-        resolve(url.href);
+        resolve({ url: url.href, stale: server.stale === true });
       } catch {
         reject(new Error(err.trim() || `freehand web --background exited with status ${code}`));
       }
@@ -111,29 +112,42 @@ function startServer(bin) {
   });
 }
 
-// While the app is open it says so to the server every minute (an idle server with no one looking ends), and if the
-// server has gone (ended, killed, the machine slept through its end) it starts one again and reloads the page.
+// While the app is open it keeps the server alive and recovers it if it stops answering. A busy older build is
+// replaced once idle; ensure() checks again before stopping it, since another window may have started a task.
 function keepServer(bin) {
-  let misses = 0;
+  let misses = 0, checking = false;
   setInterval(async () => {
-    if (!address || !win) return;
-    const url = new URL(address);
+    if (!address || !win || restarting || checking) return;
+    checking = true;
     try {
-      const reply = await fetch(`${url.origin}/api/ping`,
-        { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000) });
-      misses = reply.ok ? 0 : misses + 1;
-    } catch {
-      misses += 1;
-    }
-    if (misses >= 2) {
-      misses = 0;
+      let replace = false;
+      const url = new URL(address);
       try {
-        await restartService(false, bin);
+        const reply = await fetch(`${url.origin}/api/ping`,
+          { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000) });
+        misses = reply.ok ? 0 : misses + 1;
+        if (reply.ok && serviceStale) replace = (await reply.json()).busy === false;
       } catch {
-        // tried again in a minute
+        misses += 1;
       }
-    }
+      if (replace || misses >= 2) {
+        misses = 0;
+        try {
+          await restartService(false, bin);
+        } catch {
+          // tried again in a minute
+        }
+      }
+    } finally { checking = false; }
   }, 60_000);
+}
+
+function showServiceUpdate() {
+  if (!win || !serviceStale) return;
+  win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
+    "'应用已更新，本地服务将在当前任务结束后自动切换到新版。' : " +
+    "'The app was updated. The local service will switch to the new version when running tasks finish.');")
+    .catch(() => {});
 }
 
 // Asks the page to do something its own keys also do: "new", "settings", "find" (sessions), "findtext", "findnext",
@@ -262,6 +276,7 @@ function createWindow(url) {
     win.webContents.once("did-finish-load", reveal);
     win.webContents.once("did-fail-load", reveal);
   }
+  win.webContents.on("did-finish-load", showServiceUpdate);
   win.loadURL(url);
   win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
     if (isMainFrame) {
@@ -350,12 +365,19 @@ async function restartService(stop = true, bin = serviceBin) {
   restarting = (async () => {
     const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
     if (win) await win.webContents.executeJavaScript(
-      "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…');");
+      "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); " +
+      "window.freehandStorage?.flush()");
     if (stop && address) {
       await callService("/api/shutdown", {});
       await new Promise((resolve) => setTimeout(resolve, 750));
     }
-    address = await startServer(bin);
+    const server = await startServer(bin);
+    serviceStale = server.stale;
+    if (server.stale && server.url === address) {
+      showServiceUpdate();
+      return;                                         // it became busy again: leave its page and stream in place
+    }
+    address = server.url;
     allowedOrigin = new URL(address).origin;
     await replayRecovery();
     if (win) await win.loadURL(address + hash);
@@ -371,7 +393,9 @@ async function launchWithRecovery() {
     serviceBin = findFreehand();
     if (serviceBin) {
       try {
-        address = await startServer(serviceBin);
+        const server = await startServer(serviceBin);
+        address = server.url;
+        serviceStale = server.stale;
         await replayRecovery();
         createWindow(address + (readState().session || ""));
         keepServer(serviceBin);
@@ -424,40 +448,30 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   recovery.ack(recoveryPath(), changes);
 });
-let updateCheck = null;
+let installedUpdates = null;
 async function checkUpdates() {
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
-  if (updateCheck) return updateCheck;
-  updateCheck = (async () => {
-    try {
-      const { autoUpdater } = require("electron-updater");
-      autoUpdater.logger = null;
-      autoUpdater.autoDownload = false;
-      autoUpdater.autoInstallOnAppQuit = false;
-      autoUpdater.on("error", () => {});
-      const found = await autoUpdater.checkForUpdates();
-      if (!found || found.updateInfo.version === app.getVersion()) return { message: "You're up to date." };
-      const answer = await dialog.showMessageBox(win, { type: "info",
-        message: `Freehand ${found.updateInfo.version} is available`,
-        detail: "Download the signed update? Installation waits until tasks and integrated terminals are finished.",
-        buttons: ["Download", "Later"], cancelId: 1 });
-      if (answer.response !== 0) return { message: "Update postponed." };
-      await autoUpdater.downloadUpdate();
-      const install = await dialog.showMessageBox(win, { type: "info", message: "Update ready",
-        buttons: ["Restart and install", "Later"], cancelId: 1 });
-      if (install.response === 0) {
-        const health = await callService("/api/ping");
-        if (health.busy) return { message: "Finish running tasks and close integrated terminals before installing." };
-        await win?.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
-        await callService("/api/shutdown", {});
-        autoUpdater.quitAndInstall(false, true);
-      }
-      return { message: "Update downloaded. Check for updates again when you are ready to install." };
-    } catch {
-      return { message: "Update check failed. Check your connection and the configured release feed." };
+  if (!installedUpdates) {
+    const metadata = require("./package.json");
+    let packageType = process.env.APPIMAGE ? "AppImage" : "";
+    if (process.platform === "linux" && !packageType) {
+      try { packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim(); }
+      catch { /* unpacked Linux builds use manual downloads */ }
     }
-  })();
-  try { return await updateCheck; } finally { updateCheck = null; }
+    const { createUpdates, prepareMacInstall } = require("./updates");
+    installedUpdates = createUpdates({ currentVersion: app.getVersion(),
+      channel: metadata.freehandUpdateChannel, macSigned: metadata.freehandMacSigned === true,
+      platform: process.platform, arch: app.runningUnderARM64Translation ? "arm64" : process.arch, packageType,
+      getUpdater: () => require("electron-updater").autoUpdater,
+      showDialog: (options) => dialog.showMessageBox(win, options), openExternal: (url) => shell.openExternal(url),
+      callService, prepareInstall: () => prepareMacInstall(require("electron").autoUpdater),
+      recoverService: () => restartService(false), saveDrafts: async () => {
+        if (!win || win.isDestroyed()) throw new Error("No window to save");
+        await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
+      },
+    });
+  }
+  return installedUpdates();
 }
 ipcMain.handle("check-updates", (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");

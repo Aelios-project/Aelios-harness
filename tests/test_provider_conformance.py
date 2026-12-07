@@ -72,6 +72,32 @@ def test_chat_stream_raises_on_mid_stream_vendor_error_or_truncated_eof():
         providers.Chat().read_stream(io.BytesIO(b'data: {"choices": [{"delta": {"content": "half"}}]}\n\n'), agent)
 
 
+@pytest.mark.parametrize("model", ["MiniMax-M4", "MiniMax-M3.1-Flash"])
+@pytest.mark.parametrize("host", ["api.minimax.io", "api.minimax.cn", "api.minimaxi.com"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "off", "none", None])
+def test_minimax_direct_chat_effort(model, host, effort):
+    # MiniMax-M4 and MiniMax-M3.1-Flash always think and take low to max (default max); none is rejected.
+    agent = _dummy_agent(model, "https://" + host + "/v1", effort=effort)
+    body = providers.Chat().body(agent)
+    if effort in ("off", "none", None):
+        assert "reasoning_effort" not in body
+    else:
+        assert body["reasoning_effort"] == effort
+    assert "thinking" not in body
+
+
+def test_minimax_m4_keeps_gateway_routing_and_request_overrides():
+    chat = providers.Chat()
+    router = _dummy_agent("minimax/minimax-m4", "https://openrouter.ai/api/v1", effort="xhigh")
+    assert chat.body(router)["reasoning"] == {"effort": "xhigh"}
+    assert "reasoning_effort" not in chat.body(router)
+    proxy = _dummy_agent("MiniMax-M4", "https://proxy.example/v1", effort="xhigh")
+    assert "reasoning_effort" not in chat.body(proxy)
+    direct = _dummy_agent("MiniMax-M4", "https://api.minimax.io/v1", effort="xhigh")
+    direct.cfg["request_extra"] = {"reasoning_effort": "low"}
+    assert chat.body(direct)["reasoning_effort"] == "low"
+
+
 def test_future_model_generations_preserve_capabilities_without_hardcoded_bumps():
     # OpenAI GPT-7+ stays steerable
     assert providers.Responses().steerable(_dummy_agent("gpt-7-astra", "https://api.openai.com/v1")) is True
@@ -161,3 +187,25 @@ def test_chat_request_extra_remains_an_explicit_override():
     agent = _dummy_agent("qwen3.8-max", "https://dashscope.aliyuncs.com/compatible-mode/v1", effort="high")
     agent.cfg["request_extra"] = {"reasoning_effort": "low"}
     assert providers.Chat().body(agent)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("effort", ["none", "off", "low", "high", "max"])
+def test_mistral_hosted_deepseek_uses_the_host_protocol(effort):
+    agent = _dummy_agent("deepseek-v4-1-flash-1017", "https://api.mistral.ai/v1", effort=effort)
+    body = providers.Chat().body(agent)
+    assert "thinking" not in body
+    assert body["reasoning_effort"] == ("none" if effort == "off" else effort)
+    agent.cfg["request_extra"] = {"reasoning_effort": "high"}
+    assert providers.Chat().body(agent)["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "high"])
+def test_deepseek_native_and_gateway_effort_protocols_are_unchanged(effort):
+    model = "deepseek-v4-1-flash-1017"
+    for base in ("https://api.deepseek.com/v1", "https://gateway.example/v1"):
+        body = providers.Chat().body(_dummy_agent(model, base, effort=effort))
+        assert body["thinking"] == {"type": "disabled" if effort == "none" else "enabled"}
+        assert body.get("reasoning_effort") == (None if effort == "none" else effort)
+    body = providers.Chat().body(_dummy_agent(model, "https://openrouter.ai/api/v1", effort=effort))
+    assert body["reasoning"] == {"effort": effort}
+    assert "thinking" not in body and "reasoning_effort" not in body

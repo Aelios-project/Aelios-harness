@@ -170,3 +170,19 @@
 .act-card:not(:hover, :focus-within) :is(.act-review, .act-stop:not(:disabled)) { opacity: 0; }
 .act-stop:disabled { opacity: .6; }
 .act-card .act-empty { grid-column: 1 / -1; }
+
+/* Keep the provenance beside the editable limits, including on narrow settings pages. */
+.model-limit-note { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+/* a connection's saved model list: the checklist wraps below the card's title row, checkboxes stay small and
+   the filter/add/tools row lines up on the right */
+dialog.settings .card.conn-sub.model-list-card { flex-wrap: wrap; }
+dialog.settings .card.conn-sub .model-list-tools { display: flex; flex-wrap: wrap; gap: 8px;
+  justify-content: flex-end; }
+dialog.settings .card.conn-sub .model-checklist { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px;
+  max-height: 260px; overflow-y: auto; }
+dialog.settings .card.conn-sub .model-checklist-row { display: flex; align-items: center; gap: 8px;
+  font-size: 13px; }
+dialog.settings .card.conn-sub .model-checklist-row input[type="checkbox"] { width: auto; flex: none; margin: 0; }
+dialog.settings .card.conn-sub .model-checklist-row .model-checklist-name { overflow-wrap: anywhere; }
+dialog.settings .card.conn-sub .model-checklist-row .model-checklist-mark { color: var(--muted);
+  font-size: 11.5px; flex: none; }

@@ -24,6 +24,7 @@ def stopped(client, chrome_page):
     controller.agent.journal("user", text=text)
     controller.agent.save_transcript()
     controller.agent.interrupted()
+    controller.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
     start(chrome_page, client, sid)
     chrome_page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
     yield chrome_page

@@ -71,7 +71,8 @@ class Stdio:
     """A server started as a process: one JSON message per line, in and out."""
 
     def __init__(self, spec: dict[str, Any]) -> None:
-        env = {**os.environ, **{str(k): expand(v) for k, v in (spec.get("env") or {}).items()}}
+        value = str if spec.get("_literal") else expand
+        env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -90,7 +91,11 @@ class Stdio:
             if not line:
                 continue
             try:
-                self.inbox.put(json.loads(line))
+                message = json.loads(line)
+                if isinstance(message, dict):
+                    self.inbox.put(message)
+                else:
+                    self.errors.append(line)
             except ValueError:                       # a server that prints something else on stdout: not a message
                 self.errors.append(line)
         self.inbox.put(None)
@@ -118,7 +123,10 @@ class Stdio:
         except queue.Empty:
             raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
         if message is None:
-            self.proc.wait(5)
+            try:
+                self.proc.wait(min(timeout, 0.1))
+            except subprocess.TimeoutExpired:
+                raise McpError("the server closed its output before replying" + self.said()) from None
             raise McpError(f"the server stopped (exit status {self.proc.returncode})" + self.said())
         return message
 
@@ -136,7 +144,8 @@ class Http:
 
     def __init__(self, spec: dict[str, Any]) -> None:
         self.url = str(spec["url"])
-        self.headers = {str(k): expand(v) for k, v in (spec.get("headers") or {}).items()}
+        value = str if spec.get("_literal") else expand
+        self.headers = {str(k): value(v) for k, v in (spec.get("headers") or {}).items()}
         self.session: str | None = None
         self.version: str | None = None
         self.inbox: deque[dict[str, Any]] = deque()
@@ -156,6 +165,7 @@ class Http:
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":
                     data: list[str] = []
+                    wanted = message.get("id") if "method" in message else None
                     for raw in resp:
                         line = raw.decode("utf-8", "replace").rstrip("\r\n")
                         if line.startswith("data:"):
@@ -163,6 +173,9 @@ class Http:
                         elif not line and data:
                             self._take("\n".join(data))
                             data = []
+                            if wanted is not None and any(m.get("id") == wanted and "method" not in m
+                                                         and ("result" in m or "error" in m) for m in self.inbox):
+                                break
                     if data:
                         self._take("\n".join(data))
                 else:
@@ -238,12 +251,18 @@ class Client:
     def tools(self) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         cursor = None
+        cursors: set[str] = set()
         for _ in range(50):                          # pages; no real server has this many
             page = self.request("tools/list", {"cursor": cursor} if cursor else None)
             found += [t for t in page.get("tools") or [] if isinstance(t, dict) and t.get("name")]
             cursor = page.get("nextCursor")
             if not cursor:
                 break
+            if not isinstance(cursor, str) or cursor in cursors:
+                raise McpError("the server returned an invalid or repeated tools/list cursor")
+            cursors.add(cursor)
+        else:
+            raise McpError("the server's tool list exceeded 50 pages; the list is incomplete")
         return found
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -261,7 +280,7 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     # Unix socket paths are limited (~104 bytes on macOS), so keep the basename short.
     short = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20]
     path = root / f"{short}-{sig}.sock"
-    if len(str(path)) > 96:
+    if len(os.fsencode(path)) > 96:
         path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
     return path
 
@@ -394,6 +413,9 @@ class PersistentClient:
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
     """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
+    if "_acp_socket" in spec:
+        from freehand.acp_mcp import Remote
+        return Remote(name, spec, timeout)
     if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)

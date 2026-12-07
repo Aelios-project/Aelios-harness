@@ -227,6 +227,7 @@ def queued_session(page, tmp_path, monkeypatch):
     controller = controllers[-1]
     controller.agent.journal("user", text="Initial request")
     controller.agent.journal("assistant", text="Working on the initial request.")
+    controller.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
     controller.busy = True
     page.eval(f"openSession({json.dumps(sid)}).then(() => true)")
     try:

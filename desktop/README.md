@@ -28,10 +28,29 @@ These actions use the shared local server API, so they also work in `freehand we
 ## Supported platforms
 
 Desktop builds target **macOS (Apple Silicon and Intel)** and **Linux x64**. The release workflow builds on native
-macOS runners and Ubuntu 24.04; Linux packaging produces AppImage and deb files. Other Linux distributions and
+macOS runners and Ubuntu 24.04; Linux packaging produces AppImage, deb and x86_64 RPM files.
+RPM packages are intended for Fedora users; the build matrix does not test every Linux distribution.
 Linux ARM64 desktop builds are not covered by the release matrix. **Native Windows: coming soon.**
 The CLI and web interface support macOS and Linux, including Linux under WSL2; WSL2 desktop GUI builds are not a
-release target. Signed macOS installers and a public update feed are not published yet.
+release target. The published 0.1.1 macOS previews are ad-hoc signed, not Developer ID signed/notarized;
+install them manually. See the update and release requirements below.
+
+## Install the RPM on Fedora
+
+Download the `freehand-desktop-VERSION.x86_64.rpm` asset from
+[GitHub Releases](https://github.com/microsoft/FreeHand/releases) when available, replacing `VERSION` below with
+that release's version. Install it with dnf so dependencies and installed files are managed by the system:
+
+```sh
+sudo dnf install ./freehand-desktop-VERSION.x86_64.rpm
+rpm -q freehand-desktop                  # show the installed version
+sudo dnf remove freehand-desktop         # uninstall the app
+```
+
+Launch **Freehand** from your desktop's application menu. The package includes the CLI; no separate Python or Node
+installation is needed. A newer downloaded RPM can be installed with the same `dnf install ./...rpm` command.
+These are standalone release assets, not a configured dnf repository. Uninstalling the package does not delete your
+sessions and credentials in `~/.freehand`.
 
 ## Run from source
 
@@ -65,8 +84,12 @@ team signature. A click on the card opens its session.
 
 ## Build installers
 
+Build on the target OS/architecture so the bundled CLI matches Electron. Linux builds also need `rpmbuild` and xz:
+install `rpm xz-utils` with apt on Ubuntu, or `rpm-build xz` with dnf on Fedora. The release workflow installs these
+build tools on its Ubuntu x64 runner.
+
 ```bash
-npm run dist       # dmg and zip on macOS, AppImage and deb on Linux, in desktop/dist/
+npm run dist       # dmg and zip on macOS, AppImage, deb and rpm on Linux, in desktop/dist/
 ```
 
 `build/icon.png` is the logo's square icon, edge to edge, for Linux and Windows. `build/icon-mac.png` is the same
@@ -74,9 +97,9 @@ icon at 824 of 1024 pixels with a soft shadow, the margin every macOS icon has: 
 larger than its neighbours. Both are generated from `src/freehand/web/favicon.svg`;
 regenerate them from the repository root with `uv run --no-project desktop/scripts/render-icons.py`.
 
-Before public distribution, supply your Developer ID and notarization credentials and run the explicit release
-workflow described below. The CLI bundle and updater are implemented, but a locally built app is not a notarized
-release and does not establish a working public update feed.
+For signed distribution, supply your Developer ID and notarization credentials and run the explicit release
+workflow described below. Locally built installers default to the preview channel and manual macOS updates;
+merely building an installer does not establish a working public update feed.
 
 ## What the app adds to the page
 
@@ -111,16 +134,55 @@ npm run dist                # bundle CLI, then installers
 `npm run app` supplies development-only signing flags via `scripts/dev-app.js`. `npm run dist` does not use them:
 release installers keep hardened runtime and notarization enabled. Do not distribute a development build as a release.
 
-The manual **Desktop release** workflow builds native macOS arm64/x64 and Linux artifacts. macOS releases fail
-closed without `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_CONTENT`, `APPLE_API_KEY_ID`, and
-`APPLE_API_ISSUER` secrets. The key is materialized in a restricted temporary file, not printed. Publishing is an
-explicit workflow input and creates a draft GitHub release. Both desktop and PyPI releases must first pass the
-same [shared CI checks](../docs/releasing.md) on the selected release commit. Check the owner/repository in
-`package.json` before using a fork. Both ZIP/update metadata and installers must be released together; updating a macOS
-application requires the same signing identity.
+### Release and update channels
 
-Installed builds check the configured feed and ask before downloading and restarting to install. Installation waits
-for agent tasks and integrated terminals to finish, then shuts down the old service. Development windows do not check. No signed release is produced merely by having this configuration in the repository.
+The manual **Desktop release** workflow builds native macOS arm64/x64 and Linux artifacts. Signed macOS builds fail
+closed without `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_CONTENT`, `APPLE_API_KEY_ID`, and
+`APPLE_API_ISSUER` secrets. The key is materialized in a restricted temporary file, not printed. The workflow verifies
+code signing and notarization before accepting signed artifacts. `allow_unsigned=true` is an explicit exception for
+**preview** builds only; stable builds cannot use it.
+
+`channel` is embedded in the installed application:
+
+- **preview** (default): discovers public GitHub releases including prereleases, even when their version is plain
+  `0.2.0` rather than `0.2.0-beta.1`. Discovery considers the latest 100 releases and compares Semantic Versions.
+- **stable**: uses GitHub's latest stable release and excludes both GitHub prereleases and prerelease version strings.
+
+Neither channel installs an older or equal version. A channel is selected at build time, not inferred from the version
+suffix. There is no periodic background polling or download without confirmation. Downloading alone does not
+opt into installation on ordinary app quit.
+
+Publishing is an explicit workflow input and creates **one draft** after the shared CI checks and all three native
+builds succeed. The publishing job checks file hashes/sizes, combines both macOS architectures into `latest-mac.yml`,
+keeps AppImage, deb and RPM entries in `latest-linux.yml`, and uploads installers, ZIPs, blockmaps, metadata and desktop
+checksums together. It refuses to overwrite an existing release or a tag on another commit. Review the draft, keep its
+prerelease flag consistent with `channel`, and test it before publishing. See [releasing](../docs/releasing.md).
+The official repository is fixed in `updates.js` and `scripts/release-updates.js`; forks must change these as well as
+`package.json` before distributing their own installers.
+
+### Checking and installing updates
+
+Use **Settings → Help → Check for updates** in an installed release. Installed builds also check once shortly after
+startup; development windows do not check.
+
+- Signed Mac applications use the ZIP for Apple Silicon or Intel (including Apple Silicon running under Rosetta).
+  The current app and the target must be marked signed. Native macOS validation is completed **before** the local
+  service is stopped; it is not disabled or bypassed. Updates must retain the same signing identity.
+- Ad-hoc signed Mac previews offer the matching official DMG download instead of promising an in-place update.
+  Missing/unsupported packages link to the release page, never a package for another architecture.
+- Installed Linux x64 AppImage/deb builds use their matching native updater. Unpacked builds use manual downloads.
+- RPM builds offer the matching RPM download for manual installation with dnf; they do not switch package formats.
+- Downloading and restarting each require a separate confirmation. **Later** keeps the downloaded update ready for
+  another check during the current app session, without another download. Across app restarts, electron-updater's
+  cache is reused and verified after checking the feed again; the app never silently installs a cached update.
+- Running tasks or integrated terminals block installation. Draft saving and service shutdown must succeed first;
+  errors leave the app open. An installer rejection after shutdown attempts to reconnect the local service, with
+  **Service Health & Recovery** available if that fails. Discovery failures are not reported as “up to date”.
+
+**Bootstrapping old previews:** 0.1.0/0.1.1 already shipped with the old updater. Install the first release containing
+this update-chain fix manually; changing the workflow cannot repair code in those installed copies. Developer ID
+credentials and a signed-to-signed upgrade test on clean target machines are still required before claiming that
+macOS automatic updates have shipped successfully. The offline checks do not substitute for that test.
 
 The app offers startup retry, a development CLI picker, data-folder access, and **Help → Service Health & Recovery**.
 The server stores drafts/preferences independently of the HTTP port. Desktop changes also have a private local

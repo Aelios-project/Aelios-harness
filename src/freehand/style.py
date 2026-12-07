@@ -89,14 +89,21 @@ def ask_background(timeout: float = 0.2) -> str | None:
         return None
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    m = re.search(rb"rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)", reply)
+    m = re.search(rb"rgb:[0-9a-fA-F]+/[0-9a-fA-F]+/[0-9a-fA-F]+", reply)
+    return background_theme(m.group().decode("ascii")) if m else None
+
+
+def background_theme(reply: str) -> str | None:
+    """Decode an OSC 11 RGB reply, whether read at startup or through the interactive input parser."""
+    m = re.fullmatch(r"(?:\x1b\]11;)?rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})"
+                     r"(?:\x07|\x1b\\)?", reply)
     if not m:
         return None
     r, g, b = (int(x, 16) / (16 ** len(x) - 1) for x in m.groups())
     return "light" if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5 else "dark"
 
 
-THEMES = ("auto", *PALETTES)       # what /theme offers: "auto" asks the terminal (OSC 11) at every start
+THEMES = ("auto", *PALETTES)
 
 
 def detect(setting: str | None = None) -> str:

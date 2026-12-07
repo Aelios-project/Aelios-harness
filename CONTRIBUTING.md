@@ -34,17 +34,23 @@ uv run pyflakes src tests
 uv run pytest -q
 ```
 
-Both checks must pass. In addition:
+Both checks must pass. For faster local feedback, run `uv run pytest -q --suite=core`; real-browser tests run with
+`uv run pytest -q --suite=browser --require-browser`. The default command still runs everything. See
+[CI checks and troubleshooting](docs/ci.md) for partitions, failure artifacts and the required PR check.
+
+Both suites must pass before merging code changes. In addition:
 
 - Add or update a test for any change in behaviour. Tests run offline against the scripted fake model APIs in
   `tests/`.
 - `src/freehand/runtime/` uses only the standard library and must import on Python 3.9.
-- Add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
-- Keep a pull request to one change.
+- Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
+- Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
+- For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
+  terminal snippet, or short recording in the pull request description.
 
-You may use an AI agent to write code. You are responsible for the result: understand every line you submit, and
-write the pull request description yourself. [AGENTS.md](AGENTS.md) has the rules an agent should follow in this
-repository.
+AI-assisted pull requests are welcome. Please test the change yourself, describe in plain language what changed and
+how you verified it, and be ready to follow up on review questions. Run your agent from the repository root so it
+loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request template.
 
 ## Layout
 

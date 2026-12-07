@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, meta, say
 from repl_driver import Driver, wait_until
 from freehand import cli, session
 from freehand.runtime import auth, providers
@@ -180,6 +180,44 @@ def test_skills_are_named_with_their_description_and_the_projects_only_in_a_trus
 
 
 # ---- headless ------------------------------------------------------------------------------------------------------ #
+def test_print_mode_expands_slash_commands_that_are_messages(tmp_path, monkeypatch):
+    (auth.home() / "commands").mkdir(parents=True)
+    (auth.home() / "commands" / "fix-issue.md").write_text("Fix issue $ARGUMENTS, with a test.")
+    work = tmp_path / "work"
+    (work / ".freehand" / "commands").mkdir(parents=True)
+    (work / ".freehand" / "commands" / "theirs.md").write_text("The project's own way.")
+    srv = FakeResponses([[say("one")], [say("two")], [say("three")], [say("four")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(work)
+        assert cli.main(["-p", "/fix-issue 42"]) == 0                     # a new session's task
+        assert cli.main(["-c", "-p", "/review"]) == 0                     # a message to an earlier session
+        assert cli.main(["-c", "-p", "/theirs"]) == 0                     # undecided folder: its commands stay out
+        assert cli.main(["-c", "-p", "/fix-issue"]) == 0                  # without arguments
+    finally:
+        srv.close()
+    users = [i["content"][0]["text"] for i in srv.requests[3]["input"] if i.get("role") == "user"]
+    assert users[0].endswith("\n\nFix issue 42, with a test.\n") and "/fix-issue" not in users[0]
+    assert "Do not change any file." in users[1] and not users[1].startswith("/review")
+    assert users[2] == "/theirs"
+    assert users[3].startswith("Fix issue ")
+
+
+def test_print_mode_uses_a_trusted_projects_commands(tmp_path, monkeypatch):
+    (tmp_path / ".freehand" / "commands").mkdir(parents=True)
+    (tmp_path / ".freehand" / "commands" / "theirs.md").write_text("The project's own way.")
+    session.set_trust(tmp_path, True)
+    srv = FakeResponses([[say("done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "/theirs now"]) == 0
+    finally:
+        srv.close()
+    task = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert task.endswith("The project's own way.\n\nnow\n")
+
+
 def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkeypatch, capsys):
     srv = FakeResponses([[say("first done")], [say("The second answer.")]])
     try:
@@ -197,6 +235,40 @@ def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkey
     assert len(found) == 1 and found[0]["meta"]["status"] == "idle"
 
     assert cli.main(["--resume", "no-such-session", "-p", "x"]) == 2
+
+
+@pytest.mark.parametrize("previous_calls", [1, 2, 3])
+def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, capsys, previous_calls):
+    script = [[call("bash", k, command="true")] for k in range(1, previous_calls)]
+    script += [[say("first done")], [call("bash", previous_calls, command="true")], [say("second done")]]
+    srv = FakeResponses(script)
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task", "--json"]) == 0
+        first = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        d = session.find(first[0]["id"])
+        assert d is not None and meta(d)["turn"] == previous_calls
+        config_path = d / "config.json"
+        config = json.loads(config_path.read_text())
+        config["max_turns"] = 2
+        config_path.write_text(json.dumps(config))
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO("second task\n"))
+        assert cli.main(["--resume", d.name, "-p", "-", "--json"]) == 0
+        second = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    finally:
+        srv.close()
+    assert first[-1]["status"] == "done"
+    assert second[0]["id"] == first[0]["id"] and second[0]["resumed"] is True
+    assert second[-1]["status"] == "replied" and second[-1]["summary"] == "second done"
+    assert second[-1]["usage"]["model_calls"] == previous_calls + 2
+    assert meta(d)["turn"] == len(srv.requests) == previous_calls + 2
+    assert meta(d)["status"] == "idle"
+    users = [i["content"][0]["text"] for i in srv.requests[previous_calls]["input"] if i.get("role") == "user"]
+    assert len(users) == 2 and users[0].endswith("first task\n") and users[1] == "second task"
+    assert any(i.get("role") == "assistant" and i["content"][0]["text"] == "first done"
+               for i in srv.requests[previous_calls]["input"])
 
 
 def test_print_mode_reads_the_task_from_standard_input(tmp_path, monkeypatch, capsys):

@@ -107,7 +107,87 @@
     const query = new URLSearchParams({ ...(sid ? { session: sid } : {}), ...data });
     return api(`/api/workbench/${name}?${query}`);
   };
-  const post = (name, data = {}, sid = view.session) => api(`/api/workbench/${name}`, { session: sid, ...data });
+  const post = async (name, data = {}, sid = view.session) => {
+    const result = await api(`/api/workbench/${name}`, { session: sid, ...data });
+    // Saving stays independent of the network, whichever editor submitted the connection.
+    if (name === "connection" && result.check_required) checkConnection(result.id, sid, true);
+    if (name === "connection" && data.operation === "delete") connectionChecks.delete(data.id);
+    return result;
+  };
+  const connectionChecks = new Map();
+  // the saved model list a connection is being edited to: ticking a checklist row edits only this map, so the
+  // page is not redrawn (focus and scroll stay) and drafts of other connections are never touched
+  const modelListDrafts = new Map();
+  const updateConnectionChecks = () => document.querySelectorAll("[data-connection-check]")
+    .forEach((node) => node.updateCheck());
+  const discoveryMessage = (error) => {
+    const messages = {
+      discovery_unauthorized: "认证失败（HTTP 401），请检查 API 密钥或重新登录。",
+      discovery_forbidden: "访问被拒绝（HTTP 403），请检查凭据权限。",
+      discovery_unsupported: "未找到模型列表接口或接口不受支持，请检查地址；仍可手动填写模型 ID。",
+      discovery_timeout: "连接检查超时，可稍后重试。",
+      discovery_credentials: "凭据不可用，请检查密钥变量或重新登录。",
+      discovery_signin: "无法刷新登录，请检查网络或重新登录。",
+      discovery_network: "无法访问服务，请检查地址、网络和 TLS 证书。",
+      discovery_unknown: "无法加载模型列表，服务可能不支持此功能；仍可手动填写模型 ID。",
+    };
+    return tr(error.message, messages[error.code]);
+  };
+  const checkConnection = (id, sid, force = false) => {
+    const previous = connectionChecks.get(id);
+    if (previous && !force) return previous.promise;
+    const check = { pending: true, models: null, error: null };
+    connectionChecks.set(id, check);
+    check.promise = (async () => {
+      let timer;
+      try {
+        // Bound what the person waits for even during DNS resolution or a sign-in refresh.
+        const got = await Promise.race([post("connection-models", { id }, sid), new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("Connection check timed out. Try again later."),
+            { code: "discovery_timeout" })), 5000);
+        })]);
+        check.models = got.models;
+        check.metadata = got.metadata;
+      } catch (error) { check.error = error; }
+      finally {
+        clearTimeout(timer);
+        check.pending = false;
+        // A newer save owns the status; late results from an older address or key must not repaint it.
+        if (connectionChecks.get(id) === check) updateConnectionChecks();
+      }
+      return check;
+    })();
+    updateConnectionChecks();
+    return check.promise;
+  };
+  const connectionCheckCard = (id, sid, current = () => true, changed = () => {}) => {
+    const status = el("span", "connection-check-status");
+    status.setAttribute("role", "status");
+    const retry = button(tr("Check again", "重新检查"), () => checkConnection(id, sid, true));
+    const node = card(tr("Connection check", "连接检查"), "", retry);
+    node.classList.add("connection-check");
+    node.dataset.connectionCheck = id;
+    node.querySelector(".what").append(status);
+    let rendered = null, pending;
+    node.updateCheck = () => {
+      node.hidden = !current();
+      if (node.hidden) return;
+      const check = connectionChecks.get(id);
+      retry.disabled = Boolean(check?.pending);
+      retry.textContent = check ? tr("Check again", "重新检查") : tr("Check connection", "检查连接");
+      status.textContent = !check ? tr("Lists models using the saved address and credentials.",
+        "使用已保存的地址和凭据获取模型列表。") : tr("Saved · ", "已保存 · ") + (check.pending
+        ? tr("Checking connection…", "正在检查连接…") : check.error ? discoveryMessage(check.error)
+          : check.models?.length ? tr(`${check.models.length} models found.`, `已获取 ${check.models.length} 个模型。`)
+            : tr("No models listed; a model ID can still be entered manually.", "未返回模型，仍可手动填写模型 ID。"));
+      if (active(node) && (rendered !== check || pending !== check?.pending)) {
+        rendered = check; pending = check?.pending; changed(check);
+      }
+    };
+    node.updateCheck();
+    queueMicrotask(() => { if (active(node)) node.updateCheck(); });
+    return node;
+  };
   const danger = (title, detail, action = "Continue") => confirmDialog(title, detail, action, { danger: true });
   // Settings overlays a still-usable drawer; each surface owns its attached body independently.
   const active = (body) => body.isConnected
@@ -213,6 +293,86 @@
   }
   // a bar for each day (each month, for the year), each painted as the bars of the README's benchmark chart; the
   // hovered one says what was spent then and by then
+  // How much of each plan is left, for the services that report it (/api/workbench/limits). Every service is drawn
+  // the same way from the same shape; one that needs a program this machine lacks says which.
+  function planLimits(items, again) {
+    const box = el("div", "usage-limits");
+    const until = (t) => {
+      const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
+      const h = Math.floor(mins % 1440 / 60), m = mins % 60;
+      const span = d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+      return tr(`Resets in ${span}`, `${span} 后重置`);
+    };
+    const name = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
+      : w.minutes >= 1440 ? tr(`${Math.round(w.minutes / 1440)}-day limit`, `${Math.round(w.minutes / 1440)} 天限额`)
+        : w.minutes ? tr(`${Math.round(w.minutes / 60)}h limit`, `${Math.round(w.minutes / 60)} 小时限额`)
+          : tr("Limit", "限额");
+    for (const item of items) {
+      const group = el("div", "usage-limit-group"), head = el("div", "usage-limit-head");
+      head.append(el("b", "", item.name));
+      if (item.plan) head.append(el("span", "plan", item.plan));
+      group.append(head);
+      if (item.state === "ok") {
+        for (const w of item.windows) {
+          const left = Math.round(100 - w.used_percent), row = el("div", "usage-limit"), what = el("div", "what");
+          what.append(el("b", "", name(w)), el("span", "", w.resets_at ? until(w.resets_at) : ""));
+          const ring = el("span", "ring" + (left <= 10 ? " low" : ""));
+          ring.style.setProperty("--left", String(left));
+          ring.setAttribute("aria-hidden", "true");
+          row.append(what, el("span", "left", tr(`${left}% left`, `剩余 ${left}%`)), ring);
+          group.append(row);
+        }
+      } else {
+        const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
+        hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
+          + "which is not installed on this computer. Install it and sign in to see your limits here.",
+          `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
+          : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
+            `${item.source} 已安装但尚未登录。`)
+            : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
+              + (item.detail ? ` ${item.detail}` : "")));
+        const steps = el("div", "steps");
+        for (const command of missing ? [item.install, item.login] : [item.login]) {
+          if (command) steps.append(el("code", "", command));
+        }
+        if (missing && item.can_install) {
+          steps.append(button(tr("Install Codex CLI…", "安装 Codex CLI…"), async () => {
+            // the button only asks; what will run is spelled out, and nothing runs until the person agrees
+            const yes = await confirmDialog(tr("Install the Codex CLI?", "安装 Codex CLI？"),
+              tr(`Freehand will run “${item.install}” on this computer. That downloads OpenAI's Codex command-line `
+                + "program from the npm registry and installs it for your user account, next to your other global "
+                + "npm programs. Nothing else is changed, and Freehand does not read Codex's sign-in. Afterwards, "
+                + `run “${item.login}” in a terminal to sign in. You can remove it later with `
+                + "“npm uninstall -g @openai/codex”.",
+              `Freehand 将在这台电脑上运行“${item.install}”：从 npm 仓库下载 OpenAI 的 Codex 命令行程序，并安装到`
+                + "你的用户账号下（与其他全局 npm 程序放在一起）。不会改动其他内容，Freehand 也不会读取 Codex 的登录"
+                + `信息。安装后请在终端运行“${item.login}”登录。之后可用“npm uninstall -g @openai/codex”卸载。`),
+              tr("Install", "安装"));
+            if (!yes) return;
+            const done = await post("limits-install", { service: item.id, confirm: true });
+            if (!done.ok) toast(tr("Codex CLI was not installed.", "Codex CLI 未能安装。")
+              + (done.detail ? ` ${done.detail}` : ""));
+            await again();
+          }, "ink"));
+        }
+        steps.append(button(tr("Check again", "重新检查"), again));
+        hint.append(steps);
+        group.append(hint);
+      }
+      const foot = el("p", "lede fine-print", item.state === "ok"
+        ? tr(`Reported by the ${item.source} for the account it is signed in to. `,
+          `由 ${item.source} 按其登录的账号报告。`) : "");
+      if (item.manage) {
+        const link = el("a", "", tr("Manage usage ↗", "管理用量 ↗"));
+        link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
+        foot.append(link);
+      }
+      group.append(foot);
+      box.append(group);
+    }
+    return box;
+  }
+
   function usageChart(found, period) {
     const buckets = usageBuckets(found, period), n = buckets.length;
     const top = Math.max(...buckets.map((b) => b.cost), 0.01);
@@ -462,8 +622,8 @@
           popMenu(anchor, [f.name, ["Open", () => { folder = f.path; guard(load)(); }],
             ["Open in editor", () => editor(f.path, 1, sid)], "-", ["Copy path", () => copy(f.path, "path copied")]]);
         } else {
-          void fileMenu(anchor, sid, f.path, [["Open in editor", () => editor(f.path, 1, sid)],
-            ["Save as…", () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]]);
+          const extra = [["Save as…", () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]];
+          void fileMenu(anchor, sid, f.path, extra);
         }
       };
       const render = () => {
@@ -1026,6 +1186,15 @@
       const data = await request("usage");
       if (!active(body)) return;
       let period = "week";
+      // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
+      // service of the conversation in view (or the one a new conversation would use).
+      // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
+      const known = data.items.some((s) => s.service);
+      const current = known ? (view.state || view.overview || {}).service || "" : "";
+      const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      let service = current, limitItems = [];
+      const mine = (s) => !service || s.service === service;
+      const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
       const PERIODS = [["week", tr("7 days", "7 天")], ["month", tr("This month", "本月")],
         ["year", tr("This year", "本年")]];
       const periods = seg(PERIODS, period, (v) => { period = v; draw(); });
@@ -1044,13 +1213,13 @@
       const result = el("div", "usage-result"), draw = () => {
         periods.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", PERIODS[i][0] === period));
         const from = since(period);
-        const found = data.items.filter((s) => s.updated >= from);
+        const found = data.items.filter((s) => s.updated >= from && mine(s));
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
         {
           const start = since(period, 1), stop = period === "week" ? from : start + (Date.now() / 1000 - from);
-          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop)
+          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop && mine(s))
             .reduce((n, s) => n + (s.cost || 0), 0);
           if (earlier > 0) change = cost / earlier - 1;
         }
@@ -1059,8 +1228,12 @@
         const whole = money(cost), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
         const figure = el("b", "", cents ? whole.slice(0, -3) : whole);
         if (cents) figure.append(el("small", "", cents));
-        const caption = { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
-          "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
+        const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices",
+          "本月由订阅承担（按 API 价格折算）"), week: tr("Covered by your plan in the last 7 days, at API prices",
+          "最近 7 天由订阅承担（按 API 价格折算）"), year: tr("Covered by your plan this year, at API prices",
+          "今年由订阅承担（按 API 价格折算）") }[period]
+          : { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
+            "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
         total.append(el("span", "label", caption), figure);
         if (change !== null) {
           const was = { month: tr("the same days last month", "上月同期"), week: tr("the 7 days before",
@@ -1073,7 +1246,8 @@
         overview.append(head);
         // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
         overview.append(cost > 0 ? usageChart(found, period)
-          : el("div", "usage-empty", tr("Nothing spent in this period.", "这段时间没有花费。")));
+          : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
+            "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
@@ -1097,7 +1271,25 @@
             "部分模型没有已知价格，总计未包含它们。")));
         }
       };
-      body.replaceChildren(result,
+      // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
+      const limitsBox = el("div", "usage-limits-slot");
+      const drawLimits = () => {
+        const shown = limitItems.filter((item) => !service || item.service === service);
+        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
+          planLimits(shown, () => loadLimits(true))] : []));
+      };
+      const loadLimits = async (fresh) => {
+        const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
+        if (!active(body)) return;
+        limitItems = found.items;
+        drawLimits();
+      };
+      loadLimits(false);
+      const filter = el("label", "usage-filter");
+      filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
+        ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
+      filter.hidden = !services.length;
+      body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
           + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
@@ -1231,9 +1423,11 @@
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.auth === "chatgpt" || (serviceOf(p)?.id === "chatgpt");
+      const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
+        || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
-        : signs(p) ? ["warn", tr("Needs you to sign in", "需要登录")] : ["warn", tr("Needs an API key", "需要 API 密钥")];
+        : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
+          : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
         await loadOverview();
@@ -1241,7 +1435,6 @@
         data = await request("connections");
         if (active(body)) draw();
       };
-      const lists = new Map();                    // connection -> the models its service lists, once asked
       const draw = () => {
         const current = data.items.find((p) => p.id === data.active);
         if (modelsView.open === undefined) {
@@ -1331,6 +1524,14 @@
         // the key first when it is missing: nothing else works without it
         const keyRow = () => {
           if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          if (p.config.provider === "copilot") {
+            return sub("GitHub Copilot", p.credential?.ready
+              ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
+              : tr("Requires the optional official SDK; uses your Copilot subscription.",
+                "需要安装可选的官方 SDK；使用你的 Copilot 订阅。"),
+            button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
+              .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
+          }
           if (signs(p)) {
             if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
               "已用你的 ChatGPT 订阅登录。"));
@@ -1338,6 +1539,11 @@
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
+          // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
+          if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
+            p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
+              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex].",
+                "请运行 `gcloud auth application-default login`，并安装 freehand-ai[vertex]。"));
           const box = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
           box.autocomplete = "new-password";
           box.setAttribute("aria-label", "API key");
@@ -1359,14 +1565,17 @@
           if (!where) setTimeout(() => box.isConnected && box.focus());
           return r;
         };
-        rows.push(keyRow());
+        let editingKey = false;
+        const keyCard = keyRow();
+        keyCard.addEventListener("input", () => { editingKey = true; checkCard.updateCheck(); });
+        rows.push(keyCard);
         // the model, from what the service lists; any other ID can still be typed
         const currentModel = p.config.model || "";
-        const listed = lists.get(p.id);
+        let listed = connectionChecks.get(p.id)?.models;
         const picker = select([], "");
         picker.setAttribute("aria-label", tr("Model", "模型"));
         const fillPicker = () => {
-          const names = [...new Set([currentModel, ...(listed || [])].filter(Boolean))];
+          const names = [...new Set([currentModel, ...(p.models || listed || [])].filter(Boolean))];
           picker.replaceChildren();
           const option = (value, label) => { const o = el("option", "", label); o.value = value; o.title = value;
             picker.append(o); };
@@ -1402,23 +1611,165 @@
           if (custom.value.trim() === currentModel) return;
           await choose(custom.value.trim() || null);
         }));
-        const modelDetail = modelsView.pendingDefault === p.id && !listed
-          ? tr("Choose a model to start using this connection.", "选择一个模型后即可开始使用这个连接。")
-          : !p.credential?.ready ? tr("The list appears once the key works.", "密钥可用后会列出可选模型。")
-          : listed === undefined ? tr("Loading the models this service offers…", "正在读取这个服务提供的模型…")
-            : listed === null ? tr("This service did not list its models; choose Other model to type one.",
-              "这个服务没有返回模型列表，可选“其他模型…”手动填写。") : tr("Pick one, or choose Other model to type one.",
-              "选择一个，或选“其他模型…”手动填写。");
-        rows.push(sub(tr("Model", "模型"), modelDetail, picker, custom));
-        if (p.credential?.ready && listed === undefined) {
-          lists.set(p.id, undefined);
-          post("connection-models", { id: p.id }).then((got) => got.models, () => null).then(guard(async (models) => {
-            lists.set(p.id, models && models.length ? models : null);
-            // waiting to be the default with no model yet: the first it lists, which the person can change here
-            if (models?.length && modelsView.pendingDefault === p.id && !p.config.model) await choose(models[0]);
-            else if (active(body) && modelsView.open === p.id) draw();
-          }));
-        }
+        const modelCard = sub(tr("Model", "模型"), "", picker, custom);
+        const modelDetail = el("span");
+        modelCard.querySelector(".what").append(modelDetail);
+        rows.push(modelCard);
+        // Models: the list this connection's pickers offer. Saved names and names the last check found are shown
+        // (plus names typed below); ticking only edits a per-connection draft, so nothing is fetched or redrawn.
+        const modelsCard = sub(tr("Model list", "模型列表"), "");
+        modelsCard.classList.add("model-list-card");
+        const modelStatus = el("span", "model-list-status");
+        modelStatus.setAttribute("role", "status");
+        modelsCard.querySelector(".what").append(modelStatus);
+        const modelFilter = textBox("", "search", tr("Filter models", "筛选模型"));
+        modelFilter.setAttribute("aria-label", tr("Filter models", "筛选模型"));
+        modelFilter.hidden = true;
+        const addBox = textBox("", "text", tr("Add model ID", "添加模型 ID"));
+        addBox.setAttribute("aria-label", tr("Add model ID", "添加模型 ID"));
+        const checklist = el("div", "model-checklist");
+        const modelListDraft = () => {
+          let draft = modelListDrafts.get(p.id);
+          if (!draft) {
+            draft = { checked: new Set(p.models || []), added: [] };
+            modelListDrafts.set(p.id, draft);
+          }
+          return draft;
+        };
+        // the candidates in the checklist's own order (default, saved, discovered, typed), independent of the
+        // filter: saving and the limit checks use the same order the rows are shown in
+        const candidateNames = () => [...new Set([...(currentModel ? [currentModel] : []), ...(p.models || []),
+          ...(listed || []), ...(modelListDrafts.get(p.id)?.added || [])])];
+        const saveList = button(tr("Save list", "保存列表"), async () => {
+          const draft = modelListDrafts.get(p.id);
+          const checked = draft ? draft.checked : new Set(p.models || []);
+          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
+          await post("connection", { operation: "models", id: p.id, models: names });
+          await loadOverview();
+          view.models = null;              // the composer's next open starts from the new list, not the old one
+          if (!view.session) drawModel();
+          data = await request("connections");
+          modelListDrafts.delete(p.id);
+          if (active(body)) draw();
+          toast(tr("Model list saved", "模型列表已保存"));
+        }, "ink");
+        const useService = button(tr("Use the service's list", "使用服务列表"), async () => {
+          await post("connection", { operation: "models", id: p.id, models: [] });
+          await loadOverview();
+          view.models = null;
+          if (!view.session) drawModel();
+          data = await request("connections");
+          modelListDrafts.delete(p.id);
+          if (active(body)) draw();
+          toast(tr("Saved list removed; pickers ask the service again",
+            "已移除保存列表；选择器将重新询问服务"));
+        });
+        const updateSaveButton = () => {
+          const draft = modelListDrafts.get(p.id);
+          const checked = draft ? draft.checked : new Set(p.models || []);
+          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
+          let reason = "";
+          if (!names.length) {
+            reason = tr("Tick the models to offer — up to 1000.",
+              "勾选要提供的模型 —— 最多 1000 个。");
+          } else if (names.length > 1000) {
+            reason = tr(`At most 1000 models; ${names.length} are ticked.`,
+              `最多 1000 个模型；已勾选 ${names.length} 个。`);
+          } else if (names.some((name) => name.length > 1000)) {
+            reason = tr("Each model ID is at most 1000 characters.", "每个模型 ID 最多 1000 个字符。");
+          } else if (JSON.stringify(names).length > 100000) {
+            reason = tr("The list is too large to save.", "列表过大，无法保存。");
+          }
+          saveList.disabled = Boolean(reason);
+          saveList.title = reason;
+          // button() re-enables its node after a run, so this must run on every draw, not before a click
+          useService.disabled = !p.models?.length;
+          useService.title = p.models?.length ? ""
+            : tr("No saved list to remove", "没有可移除的已保存列表");
+        };
+        const drawModelsList = () => {
+          const discovered = new Set(listed || []);
+          const saved = new Set(p.models || []);
+          const draft = modelListDrafts.get(p.id);
+          const typed = draft ? [...draft.added] : [];
+          const all = candidateNames();
+          const query = modelFilter.value.trim().toLowerCase();
+          // a check that finishes while the person ticks must not drop their place
+          const focusedName = checklist.contains(document.activeElement)
+            ? document.activeElement.closest(".model-checklist-row")?.querySelector("input")?.dataset.name : null;
+          const checklistScroll = checklist.scrollTop;
+          checklist.replaceChildren();
+          for (const name of all.filter((n) => !query || n.toLowerCase().includes(query))) {
+            const row = el("label", "model-checklist-row");
+            const box = el("input");
+            box.type = "checkbox";
+            box.dataset.name = name;
+            const isDefault = name === currentModel;
+            box.checked = isDefault || (draft ? draft.checked.has(name) : saved.has(name));
+            box.disabled = isDefault;    // the composer shows the in-use model only when the list has it
+            box.addEventListener("change", () => {
+              const d = modelListDraft();
+              if (box.checked) d.checked.add(name); else d.checked.delete(name);
+              updateSaveButton();
+            });
+            row.append(box, el("span", "model-checklist-name", name));
+            if (saved.has(name)) row.append(el("span", "model-checklist-mark", tr("saved", "已保存")));
+            if (listed && !discovered.has(name) && !typed.includes(name)) {
+              row.append(el("span", "model-checklist-mark", tr("not listed by the service", "服务未列出")));
+            }
+            checklist.append(row);
+          }
+          if (focusedName) {
+            [...checklist.querySelectorAll(".model-checklist-row input")]
+              .find((b) => b.dataset.name === focusedName)?.focus();
+            checklist.scrollTop = checklistScroll;
+          }
+          modelFilter.hidden = all.length <= 10;
+          modelStatus.textContent = saved.size
+            ? tr(`Saved list: ${saved.size} models — pickers use it without asking the service`,
+              `已保存列表：${saved.size} 个模型 —— 选择器无需询问服务即可使用`)
+            : tr("No saved list — pickers ask the service", "没有已保存列表 —— 选择器会询问服务");
+          updateSaveButton();
+        };
+        const addName = button(tr("Add", "添加"), () => {
+          const name = addBox.value.trim();
+          if (!name) return;
+          const draft = modelListDraft();
+          if (!draft.added.includes(name)) { draft.added.push(name); draft.checked.add(name); }
+          addBox.value = "";
+          drawModelsList();
+        });
+        modelFilter.addEventListener("input", drawModelsList);
+        addBox.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") { event.preventDefault(); addName.click(); }
+        });
+        const modelTools = el("div", "model-list-tools");
+        modelTools.append(modelFilter, addBox, addName, saveList, useService);
+        modelsCard.append(modelTools, checklist);
+        drawModelsList();
+        const updateModels = (check) => {
+          listed = check?.models;
+          const selected = picker.value;
+          fillPicker();
+          if ([...picker.options].some((o) => o.value === selected)) picker.value = selected;
+          const offered = p.models?.length ? p.models : listed;
+          const detail = modelsView.pendingDefault === p.id && !offered?.length
+            ? tr("Choose a model to start using this connection.", "选择一个模型后即可开始使用这个连接。")
+            : check?.pending ? tr("Loading the models this service offers…", "正在读取这个服务提供的模型…")
+              : !offered?.length
+                ? tr("Choose Other model to type a model ID.", "可选“其他模型…”手动填写模型 ID。")
+                : tr("Pick one, or choose Other model to type one.", "选择一个，或选“其他模型…”手动填写。");
+          modelDetail.textContent = detail;
+          if (offered?.length && modelsView.pendingDefault === p.id && !p.config.model && selected !== "\u0000other") {
+            guard(() => choose(offered[0]))();
+          }
+          if (!check?.pending) drawModelsList();   // a pending re-check must not rebuild under a ticking finger
+        };
+        const checkCard = connectionCheckCard(p.id, sid, () => !editingKey, updateModels);
+        checkCard.classList.add("conn-sub");
+        rows.push(checkCard);
+        rows.push(modelsCard);
+        if (p.credential?.ready && !connectionChecks.has(p.id)) checkConnection(p.id, sid);
         // effort in three steps, with the model's own default first
         const efforts = [["", tr("Default", "默认")], ["low", tr("Low", "低")], ["medium", tr("Medium", "中")],
           ["high", tr("High", "高")]];
@@ -1460,9 +1811,12 @@
             const tile = el("button", "service-tile");
             tile.type = "button";
             tile.dataset.service = preset.id;
-            const hint = preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+            const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
+              : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
-                : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口") : tr("API key", "API 密钥");
+                : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
+                  : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
+                    : tr("API key", "API 密钥");
             const words = el("span", "words");
             words.append(el("b", "", preset.id === "chatgpt" ? "ChatGPT" : preset.name.replace(/ \(local\)$/, "")),
               el("span", "", hint));
@@ -1505,6 +1859,27 @@
           rows.push(card(tr("Address", "地址"), tr("Where it runs on this computer.", "它在本机运行的地址。"),
             fieldsOf.api_base));
         }
+        // what a service's address leaves open (Amazon Bedrock's region, an Azure resource), and the name Azure
+        // calls a model by: asked here and filled in when the connection is added
+        const placeNames = { region: [tr("Region", "区域"), tr("Where your account's models are enabled, like us-east-1.",
+          "账户中模型已启用的区域，例如 us-east-1。")], resource: [tr("Resource", "资源名"),
+          tr("Your resource's name, as it appears in its endpoint address.", "资源名称，即端点地址中的那一段。")],
+          project: [tr("Project", "项目"), tr("Your Google Cloud project's ID, as `gcloud config get project` shows it.",
+            "Google Cloud 项目 ID，即 `gcloud config get project` 显示的值。")] };
+        const places = Object.entries(preset.places || {}).map(([place, spec]) => {
+          const [title, hint] = placeNames[place] || [place, ""];
+          const box = textBox(spec.value || "", "text", { region: "us-east-1", project: "my-project" }[place]
+            || "my-resource");
+          box.setAttribute("aria-label", title);
+          rows.push(card(title, hint, box));
+          return { place, spec, title, box };
+        });
+        const deployment = preset.deployment ? textBox(config.model || "", "text", config.model || "") : null;
+        if (deployment) {
+          deployment.setAttribute("aria-label", tr("Deployment", "部署名"));
+          rows.push(card(tr("Deployment", "部署名"), tr("The name the model was given when it was deployed.",
+            "部署模型时为它起的名称。"), deployment));
+        }
         const key = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
         key.autocomplete = "new-password";
         key.setAttribute("aria-label", "API key");
@@ -1515,6 +1890,9 @@
             "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
             `在你的 ${name || "服务"} 账户中获取。`), key));
         }
+        // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
+        if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
+          preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
         let asDefault = true;
         rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
           tr("Use for new conversations", "用于新会话"))));
@@ -1526,6 +1904,20 @@
         };
         const create = async () => {
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
+          if (places.length) {
+            let address = preset.address;
+            for (const { place, spec, title, box } of places) {
+              const value = box.value.trim();
+              if (!new RegExp(`^(?:${spec.pattern})$`).test(value)) throw new Error(tr(`Enter ${spec.what}.`,
+                `请填写有效的${title}。`));
+              address = address.replace(`{${place}}`, value);
+            }
+            config.api_base = address;
+          }
+          if (deployment) {
+            if (!deployment.value.trim()) throw new Error(tr("Enter the deployment's name.", "请填写部署名。"));
+            config.model = deployment.value.trim();
+          }
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
@@ -1549,27 +1941,46 @@
           if (active(body)) draw();
           toast(tr("Connection added", "连接已添加"));
         };
-        if (preset.id === "chatgpt") {
-          const ready = data.items.some((p) => signs(p) && p.credential?.ready);
+        if (preset.id === "copilot") {
+          const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
+          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
+            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
+          button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
+            () => ready ? create() : signIn(create, "copilot"), "ink")));
+        } else if (preset.id === "chatgpt") {
+          const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => ready ? create() : signIn(create), "ink")));
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
-      // ChatGPT's sign-in happens in the browser; this waits for it, then goes on
-      const signIn = async (then) => {
-        const { signin } = await api("/api/login", { service: "chatgpt" });
-        if (signin.error || !signin.url) throw new Error(signin.error || tr("The sign-in could not start.",
-          "无法开始登录。"));
-        window.open(signin.url, "_blank", "noopener");
-        toast(tr("Finish signing in in your browser", "请在浏览器中完成登录"));
-        for (let i = 0; i < 400 && active(body); i++) {
-          await new Promise((r) => setTimeout(r, 1500));
-          const next = await api(withCwd("/api/settings")).catch(() => null);
-          if (next?.signin?.error) throw new Error(next.signin.error);
-          if (next?.signin?.done) { await then(); return; }
-        }
+      // SDK startup can take time on first use; keep polling until the device code is ready.
+      const signIn = async (then, service = "chatgpt") => {
+        let { signin } = await api("/api/login", { service });
+        let opened = false;
+        const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
+        notice.setAttribute("role", "status");
+        body.prepend(notice);
+        try {
+          for (let i = 0; i < 400 && active(body); i++) {
+            if (signin?.error) throw new Error(signin.error);
+            if (signin?.url && !opened) {
+              opened = true;
+              window.open(signin.url, "_blank", "noopener");
+              const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
+              link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+              notice.replaceChildren(text(signin.code
+                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
+                : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+            }
+            if (signin?.done) { await then(); return; }
+            await new Promise((r) => setTimeout(r, 1500));
+            const next = await api(withCwd("/api/settings")).catch(() => null);
+            if (next?.signin) signin = next.signin;
+          }
+          if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
+        } finally { notice.remove(); }
       };
       draw();
     },
@@ -1632,7 +2043,7 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt";
+        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
@@ -1759,11 +2170,12 @@
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
-        anthropic: "Anthropic Messages" };
+        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["none", tr("No authentication", "无需认证")]],
+        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
       const fields = {};
@@ -1808,6 +2220,31 @@
       const effort = entry("reasoning_effort", tr("Reasoning effort", "推理强度"),
         tr("A level your model supports, such as low, medium or high.",
           "填写模型支持的级别，例如 low、medium 或 high。"), data.defaults?.reasoning_effort || "high");
+      const tierSelect = (value, inherited = false) => {
+        const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")
+          : tr("Unspecified (server default)", "未指定（跟随服务端）")],
+        ["default", tr("Standard (default)", "标准（default）")],
+        ["priority", tr("Priority (fast mode)", "优先（priority）")],
+        ["auto", tr("Automatic (auto)", "自动（auto）")], ["flex", "Flex (flex)"],
+        ["fast", "Fast (fast)"], ["ultrafast", "Ultrafast (ultrafast)"], ["scale", "Scale (scale)"]];
+        // Preserve explicit values from newer APIs or compatible services when editing other settings.
+        if (value && !choices.some(([key]) => key === value)) choices.push([value, value]);
+        return select(choices, value || "");
+      };
+      const tier = tierSelect(values.service_tier);
+      tier.setAttribute("aria-label", tr("Processing tier", "处理档位"));
+      fields.service_tier = tier;
+      const tierCard = card(tr("Processing tier", "处理档位"), tr(
+        "Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the service; "
+          + "Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only.",
+        "未指定时不发送档位，不改变模型和推理强度。支持情况和计费由服务决定，优先处理可能费用更高；"
+          + "ChatGPT 订阅支持情况尚未确认。保存后仅影响新会话。"), tier);
+      const tierRows = [tierCard];
+      const showTiers = () => {
+        for (const row of tierRows) row.hidden = provider.value !== "openai-responses";
+      };
+      provider.addEventListener("change", showTiers);
+      showTiers();
       const connection = [
         card(tr("Protocol", "协议"), tr("How Freehand talks to the service", "Freehand 与服务通信的方式"), provider),
         entry("api_base", tr("Endpoint", "接口地址"), tr("Empty: the service's own. OpenAI APIs usually include /v1.",
@@ -1833,15 +2270,81 @@
       if (profile?.credential?.saved) connection.push(card(tr("Remove saved key", "移除已保存的密钥"), tr(
         "Applied when saving. Shared key variables affect other connections too; environment variables stay unchanged.",
         "保存时生效。不会删除环境变量；使用同一密钥变量的其他连接也会受影响。"),
-      toggle(false, (on) => { removeKey = on; }, tr("Remove saved key", "移除已保存的密钥"))));
+      toggle(false, (on) => { removeKey = on; forgetChoices(); }, tr("Remove saved key", "移除已保存的密钥"))));
       const budgets = [
         entry("context_window", tr("Context window", "上下文窗口"), tr(
-          "Optional token limit for context accounting. Empty uses the model catalog.",
-          "可选，用于计算上下文容量；留空使用模型目录数据。"), "", "tokens"),
+          "Tokens available for context. Your entry overrides the connection's catalog defaults.",
+          "上下文可用 Token 数；手动填写可覆盖目录建议值。"), "", "tokens"),
         entry("max_output_tokens", tr("Output token limit", "输出 Token 上限"), tr(
-          "Optional request limit; ChatGPT sign-in ignores this setting. Empty uses the runtime default.",
-          "可选的请求输出上限；ChatGPT 登录模式不使用此项。留空使用运行时默认值。"), "", "tokens"),
+          "Maximum tokens per reply. ChatGPT sign-in ignores this setting.",
+          "每次回复的 Token 上限；ChatGPT 登录模式不使用此项。"), "", "tokens"),
       ];
+      const limitNote = text("", "model-limit-note");
+      limitNote.setAttribute("role", "status");
+      const automaticLimits = new Map(), manualLimits = new Set(), scopedLimits = new Set();
+      const removedModelLimits = new Set();
+      const metadata = new Map();
+      let limitsRevision = 0, limitsTimer;
+      for (const name of ["context_window", "max_output_tokens"]) {
+        if (fields[name].value) manualLimits.add(name);
+        fields[name].addEventListener("input", () => {
+          manualLimits.add(name);
+          automaticLimits.delete(name);
+          fields[name].removeAttribute("data-catalog");
+          const row = modelRows.find((row) => row.box.isConnected && row.id.value.trim() === fields.model.value.trim());
+          if (scopedLimits.has(name) && row) row.inputs[name].value = fields[name].value;
+        });
+      }
+      const refreshLimits = async () => {
+        clearTimeout(limitsTimer);
+        const revision = ++limitsRevision, id = fields.model.value.trim();
+        let info = metadata.get(id), failed = false;
+        if (id && !info) {
+          try {
+            info = (await request("model-metadata", { model: id }, null)).metadata || {};
+            metadata.set(id, info);
+          } catch { failed = true; }
+        }
+        if (!active(body) || revision !== limitsRevision || fields.model.value.trim() !== id) return;
+        const saved = modelRows.find((row) => row.box.isConnected && row.id.value.trim() === id)?.inputs || {};
+        let found = false, filled = false;
+        for (const name of ["context_window", "max_output_tokens"]) {
+          // An empty explicit model override inherits the connection; do not silently pin a catalog value.
+          const suggested = saved[name] ? saved[name].value : (!removedModelLimits.has(id) && info?.[name]);
+          found ||= Boolean(suggested);
+          // Even an intentionally cleared field must survive a late lookup or a subsequent model pick.
+          if (manualLimits.has(name)) continue;
+          const value = suggested ? String(suggested) : "";
+          fields[name].value = value;
+          automaticLimits.set(name, value);
+          if (saved[name]) scopedLimits.add(name);
+          if (value) {
+            fields[name].dataset.catalog = "true";
+            scopedLimits.add(name);
+            filled = true;
+          } else fields[name].removeAttribute("data-catalog");
+        }
+        limitNote.textContent = filled ? tr(
+          "Model limits filled in · Saved for this model only. Your entries are kept; service limits may differ.",
+          "已自动填入模型限额 · 自动值仅为此模型保存，保留手动填写值；服务实际限额可能不同。")
+          : Object.keys(saved).length && !manualLimits.size ? tr(
+            "This model inherits connection defaults. Empty output uses the runtime default.",
+            "此模型沿用连接默认限额，输出上限留空时使用运行时默认值。")
+          : found ? tr("Your manual limits are kept. You can also set limits for individual models below.",
+            "已保留手动限额，也可在下方为单个模型设置限额。")
+          : failed ? tr("Could not read the local catalog. You can still enter limits manually.",
+            "暂时无法读取本地目录，仍可手动填写限额。")
+          : id ? tr("No limits in the local catalog. Enter your service's limits, or leave empty for defaults.",
+            "本地目录暂无此模型的限额。可按服务说明填写，或留空使用默认值。")
+          : tr("Choose or type a model ID to fill limits from the local catalog. No network lookup is needed.",
+            "选择或输入模型 ID，即可从本地目录填入限额，无需联网查询。");
+      };
+      fields.model.addEventListener("input", () => {
+        ++limitsRevision;
+        clearTimeout(limitsTimer);
+        limitsTimer = setTimeout(refreshLimits, 150);
+      });
+      fields.model.addEventListener("change", () => { void refreshLimits(); });
       const requestFields = [
         jsonField("gateway", tr("Gateway (JSON)", "网关（JSON）"), tr(
           "Uses api_base, api_key_env, accounts and optional anthropic_api_base. Overrides the endpoint; "
@@ -1867,8 +2370,22 @@
           const f = field(title, values[key] ?? "", key === "reasoning_effort" ? "text" : "number");
           f.input.setAttribute("aria-label", `Override ${key}`);
           inputs[key] = f.input;
+          f.input.addEventListener("input", () => {
+            if (idField.input.value.trim() !== fields.model.value.trim() || !scopedLimits.has(key)) return;
+            fields[key].value = f.input.value;
+            manualLimits.delete(key);
+            automaticLimits.set(key, f.input.value);
+          });
           box.append(f.wrap);
         }
+        const modelTier = tierSelect(values.service_tier, true);
+        modelTier.setAttribute("aria-label", "Override service_tier");
+        inputs.service_tier = modelTier;
+        const tierRow = field(tr("Processing tier", "处理档位"), "");
+        tierRow.input.replaceWith(modelTier);
+        tierRows.push(tierRow.wrap);
+        box.append(tierRow.wrap);
+        showTiers();
         // Request bodies remain opt-in raw JSON; they are never implied to work for every protocol.
         const extra = field(tr("Extra parameters (Chat only, JSON)", "额外参数（仅 Chat，JSON）"),
           values.request_extra ? JSON.stringify(values.request_extra, null, 2) : "", "textarea");
@@ -1876,7 +2393,9 @@
         inputs.request_extra = extra.input;
         box.prepend(idField.wrap);
         box.append(extra.wrap, button(tr("Remove model override", "移除模型覆盖"), () => {
+          removedModelLimits.add(idField.input.value.trim());
           box.remove();
+          void refreshLimits();
           box.dispatchEvent(new Event("input", { bubbles: true }));
           modelOptions.dispatchEvent(new Event("input", { bubbles: true }));
         }));
@@ -1890,16 +2409,22 @@
       modelOptions.append(addOverride);
       for (const [id, config] of Object.entries(values.model_options || {})) addModel(id, config);
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
-        fields.api_key_env.value, fields.gateway.value, key.value]);
+        fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
       const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
-        if (picked) fields.model.value = picked;
+        if (picked) {
+          fields.model.value = picked;
+          fields.model.dispatchEvent(new Event("input", { bubbles: true }));
+          void refreshLimits();
+        }
       });
       choices.setAttribute("aria-label", "Available models");
       const available = card(tr("Available models", "可用模型"),
         tr("From this saved connection. You can also type a custom ID below.", "来自当前编辑的已保存连接，也可以在下方填写自定义 ID。"),
         choices);
-      const forgetChoices = () => available.remove();
+      const checkCard = profile?.id ? connectionCheckCard(profile.id, view.session,
+        () => !saving && connectionState() === savedConnection) : null;
+      const forgetChoices = () => { available.remove(); checkCard?.updateCheck(); };
       for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway, key]) {
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
@@ -1914,8 +2439,10 @@
           toast(tr("Save this connection before loading models.", "请先保存连接，再加载模型列表。"));
           return;
         }
-        const got = profile ? await post("connection-models", { id: profile.id }) : await api(withCwd("/api/models"));
+        const got = profile ? await checkConnection(profile.id, view.session) : await api(withCwd("/api/models"));
         if (!active(body) || saving || connectionState() !== connection) return;
+        if (got.error) throw got.error;
+        for (const [id, info] of Object.entries(got.metadata || {})) metadata.set(id, info);
         choices.replaceChildren();
         for (const [id, label] of [["", tr("Choose a model…", "选择模型…")],
           ...got.models.map((id) => [id, id])]) {
@@ -1931,6 +2458,10 @@
       browse.className = "link-btn load-models";
       model.querySelector(".what").append(browse);
       const save = button(profile ? tr("Save", "保存") : tr("Save defaults", "保存默认配置"), async () => {
+        const selectedModel = fields.model.value.trim();
+        await refreshLimits();
+        if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
+          "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
         const next = { provider: provider.value, auth: authentication.value };
         if (!modelOnly) next.unbounded_connection_retries = network;
         const overrides = Object.create(null);
@@ -1941,23 +2472,35 @@
           overrides[id] = {};
           for (const [key, input] of Object.entries(entry.inputs)) {
             const value = input.value.trim();
-            if (!value) continue;
+            if (!value || (key === "service_tier" && provider.value !== "openai-responses")) continue;
             if (key === "request_extra") {
               try { overrides[id][key] = JSON.parse(value); }
               catch { throw new Error(tr("Extra parameters must be valid JSON.", "额外参数必须是有效 JSON。")); }
-            } else overrides[id][key] = key === "reasoning_effort" ? value : Number(value);
+            } else overrides[id][key] = ["reasoning_effort", "service_tier"].includes(key) ? value : Number(value);
           }
         }
-        next.model_options = Object.keys(overrides).length ? overrides : null;
         for (const [name, node] of Object.entries(fields)) {
-          const typed = node.value.trim();
-          if (["gateway", "request_extra", "shell_environment_policy"].includes(name) && typed) {
+          const typed = name === "service_tier" && provider.value !== "openai-responses" ? "" : node.value.trim();
+          const automatic = automaticLimits.has(name) && typed === automaticLimits.get(name);
+          if (automatic || scopedLimits.has(name) && selectedModel) {
+            // Edits to a suggested limit must change that model's value, not a lower-priority connection default.
+            if (selectedModel && typed) {
+              overrides[selectedModel] ||= {};
+              if (automatic) overrides[selectedModel][name] ??= Number(typed);
+              else overrides[selectedModel][name] = Number(typed);
+            } else if (selectedModel && overrides[selectedModel] && !automatic) {
+              delete overrides[selectedModel][name];
+              if (!Object.keys(overrides[selectedModel]).length) delete overrides[selectedModel];
+            }
+            next[name] = null;
+          } else if (["gateway", "request_extra", "shell_environment_policy"].includes(name) && typed) {
             try {
               next[name] = JSON.parse(typed);
               if (!next[name] || Array.isArray(next[name]) || typeof next[name] !== "object") throw new Error();
             } catch { throw new Error(tr(`${name} must be a JSON object.`, `${name} 必须是 JSON 对象。`)); }
           } else next[name] = !typed ? null : numbers.has(name) ? Number(typed) : typed;
         }
+        next.model_options = Object.keys(overrides).length ? overrides : null;
         const name = next.gateway?.api_key_env || next.api_key_env
           || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
         if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
@@ -2016,17 +2559,20 @@
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
-        keyCard.hidden = Boolean(profile) && ["chatgpt", "none"].includes(authentication.value);
+        keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
+          && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
       showKey();
       if (modelOnly) {
-        body.replaceChildren(...identity, model, effort, keyCard, ...forNew, signInHint,
+        body.replaceChildren(...identity, ...(checkCard ? [checkCard] : []), model, ...budgets, limitNote,
+          effort, tierCard, keyCard, ...forNew, signInHint,
           disclosure(tr("Endpoint and authentication", "接口与认证"), ...connection, ...requestFields),
-          disclosure(tr("Limits and per-model overrides", "限制与单模型覆盖"), ...budgets, modelOptions),
+          disclosure(tr("Per-model overrides", "单模型覆盖"), modelOptions),
           actions("", ...(options.footer || []), save));
       }
       if (profile && !profile.id && profile.preset === "custom") body.querySelector("details").open = true;
+      void refreshLimits();
     },
     async skills(body) {
       const data = await request("skills");

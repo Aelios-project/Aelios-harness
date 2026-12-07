@@ -280,6 +280,7 @@
 
   // ---- the branch, under the message --------------------------------------------------------------------------------
   const branchChip = button("chip branch", "");
+  branchChip.setAttribute("aria-haspopup", "dialog");
   $("attach").after(branchChip);
   function drawBranch() {
     const s = summary;
@@ -309,27 +310,111 @@
     view.nextWorktree = { branch: branch.trim(), base };
     drawBranch();
   }
+  function branchMenu(before, branches, select, after = []) {
+    if (toggleMenuClosed(branchChip)) return;
+    closeMenus();
+    view.menuFrom = branchChip;
+    branchChip.setAttribute("aria-expanded", "true");
+    const switching = Boolean(view.session);
+    const pop = el("div", "pop branches-menu");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", tr("Choose a branch", "选择分支"));
+    const actions = (rows, cls) => {
+      const box = el("div", cls);
+      for (const row of rows) {
+        if (row === "-") { box.append(el("hr")); continue; }
+        if (typeof row === "string") { box.append(el("div", "sub", row)); continue; }
+        const [label, action] = row;
+        const b = button("", "", label);
+        b.addEventListener("click", () => { closeMenus(); action(); });
+        box.append(b);
+      }
+      return box;
+    };
+    const search = el("input");
+    search.type = "search";
+    search.placeholder = tr("Search branches", "搜索分支");
+    search.setAttribute("aria-label", search.placeholder);
+    search.setAttribute("aria-controls", "branch-list");
+    search.autocomplete = "off";
+    const list = el("div", "branch-list");
+    list.id = "branch-list";
+    list.setAttribute("role", "menu");
+    list.setAttribute("aria-label", tr("Branches", "分支"));
+    const draw = () => {
+      const q = search.value.trim().toLowerCase();
+      list.replaceChildren();
+      for (const name of branches.filter((b) => b.toLowerCase().includes(q))) {
+        const b = button("", "", switching ? tr(`Switch to ${name}`, `切换到 ${name}`) : name);
+        b.title = name;
+        b.tabIndex = -1;
+        b.setAttribute("role", "menuitem");
+        b.addEventListener("click", () => { closeMenus(); select(name); });
+        list.append(b);
+      }
+      if (!list.childElementCount) list.append(el("p", "empty", q ? tr("No branches match", "没有匹配的分支")
+        : tr("No other branches", "没有其他分支")));
+    };
+    pop.addEventListener("keydown", (event) => {
+      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.target !== search && !list.contains(event.target)) return;
+      const items = [...list.querySelectorAll("button")], at = items.indexOf(document.activeElement);
+      if (event.key === "Enter" && event.target === search) {
+        event.preventDefault();
+        items[0]?.click();
+      } else if (["ArrowDown", "ArrowUp"].includes(event.key)
+          || (at >= 0 && ["Home", "End"].includes(event.key))) {
+        event.preventDefault();
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+          : (at + (event.key === "ArrowDown" ? 1 : items.length - 1)
+             + (at < 0 && event.key === "ArrowUp" ? 1 : 0)) % items.length;
+        items[next]?.focus();
+      }
+    });
+    pop.append(actions(before, "branch-before"), search, list);
+    if (after.length) pop.append(actions(after, "branch-after"));
+    draw();
+    document.body.append(pop);
+    const box = branchChip.getBoundingClientRect();
+    const belowRoom = innerHeight - box.bottom - 16, aboveRoom = box.top - 16;
+    const below = belowRoom >= pop.offsetHeight || belowRoom >= aboveRoom;
+    const chrome = pop.offsetHeight - list.offsetHeight;
+    list.style.maxHeight = `${Math.max(0, Math.min(320, (below ? belowRoom : aboveRoom) - chrome))}px`;
+    const place = () => {
+      const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
+      pop.style.left = `${left}px`;
+      pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
+      growFrom(pop, box, left, below);
+    };
+    // Filtering keeps the popup attached to the chip, on the same side as the unfiltered list.
+    search.addEventListener("input", () => { draw(); place(); });
+    place();
+    search.focus({ preventScroll: true });
+    watchMenu(pop, branchChip);
+  }
   branchChip.addEventListener("click", () => {
     const s = summary;
     if (!s?.repo) return;
-    const others = (s.branches || []).filter((b) => b !== s.branch).slice(0, 8);
+    const others = (s.branches || []).filter((b) => b !== s.branch);
     if (!view.session) {
-      popMenu(branchChip, [
+      branchMenu([
         tr("Where the conversation works", "会话工作位置"),
         [`${view.nextWorktree ? "" : "✓ "}${tr("Local", "本地")} · ${s.branch || "HEAD"}`, () => {
           view.nextWorktree = null; drawBranch(); }],
         [tr(`New worktree from ${s.branch || "HEAD"}…`, `基于 ${s.branch || "HEAD"} 新建工作树…`),
           () => guard(chooseWorktree)(s.branch || "HEAD")],
         ...(others.length ? ["-", tr("New worktree from another branch", "基于其他分支新建工作树")] : []),
-        ...others.map((b) => [b, () => guard(chooseWorktree)(b)]),
-      ]);
+      ], others, guard(chooseWorktree));
       return;
     }
-    popMenu(branchChip, [
+    branchMenu([
       `${tr("On", "当前")} ${s.branch || "HEAD"}${s.changes ? ` · ${s.changes} ${tr("changed", "个改动")}` : ""}`,
-      ...others.map((b) => [`${tr("Switch to", "切换到")} ${b}`, () => guard(async () => {
-        await post("git", { action: "switch", branch: b }); toast(tr(`On ${b}`, `已切换到 ${b}`)); await refresh();
-      })()]),
+    ], others, guard(async (branch) => {
+      await post("git", { action: "switch", branch });
+      toast(tr(`On ${branch}`, `已切换到 ${branch}`));
+      await refresh();
+    }), [
+      "-",
       [tr("New branch…", "新建分支…"), () => guard(async () => {
         const name = await askText(tr("New branch", "新建分支"), tr(`From ${s.branch || "HEAD"}; your changes come along.`,
           `基于 ${s.branch || "HEAD"}；未提交的改动会一起带过去。`), suggestBranch(), { action: tr("Create", "创建") });

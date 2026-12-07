@@ -235,6 +235,8 @@ class Controller:
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
         self.closed = False
+        self.mcp_names: list[str] | None = None
+        self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -300,12 +302,15 @@ class Controller:
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
+                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "handoff": cfg.get("handoff"),
                 "memory": cfg.get("memory"),
                 "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
-                "provider": cfg.get("provider") or "openai-responses",
-                "account": self.account(),
+                "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
+                # which saved connection it runs on: the picker keeps recent and favorite models per connection
+                "connection": cfg.get("connection_id") or "current",
+                "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
@@ -718,7 +723,9 @@ class Controller:
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
         pending, self.pending = self.pending, {}
-        for key, value in pending.items():
+        for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
+            if key == "reasoning_effort":
+                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
                 self.configure(key, value)
             except ControlError as exc:
@@ -746,9 +753,12 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted,
+            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names,
                                           project_id=self.agent.cfg.get("project_id")) + text
             self.fresh = False
+        elif self.mcp_refresh is not None:
+            text = self.mcp_refresh + "\n\n" + text
+        self.mcp_refresh = None
         t0 = time.time()
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
@@ -828,8 +838,7 @@ class Controller:
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
-        (self.dir / "messages.json").write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n",
-                                                encoding="utf-8")
+        session._atomic_write_json(self.dir / "messages.json", records)
 
     def interrupt(self) -> None:
         with self.lock:
@@ -962,8 +971,7 @@ class Controller:
         try:
             done = self.snaps.restore_paths(last["commit"], paths)
         except SnapshotError as exc:
-            raise ControlError("The files could not be put back: the saved checkpoint could not be read.",
-                               detail=str(exc)) from None
+            raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
@@ -997,9 +1005,10 @@ class Controller:
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
-    def rewind(self, n: int, what: str) -> dict[str, Any]:
+    def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
-        message's text, for the input. The notes to the model are the terminal interface's."""
+        message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
+        restores them). The notes to the model are the terminal interface's."""
         self.idle()
         self.invalidate_suggestion()
         self._wait_snapshot()
@@ -1025,9 +1034,11 @@ class Controller:
             raise ControlError("The files have not changed since this message.")
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
+        overwritten: list[str] = []
         if code and record and changes:
             try:
-                changes = self.snaps.restore_to(record["commit"], require_end=True)
+                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                overwritten = self.snaps.overwritten[1] if self.snaps.overwritten else []
                 more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
@@ -1047,7 +1058,26 @@ class Controller:
         elif code and changes:
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
                                     f"“{firsts[n][:80]}”: {listing}.")
-        return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk}
+        return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
+                "overwritten": overwritten}
+
+    def put_back(self) -> dict[str, Any]:
+        """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
+        self.idle()
+        self.invalidate_suggestion()
+        self._wait_snapshot()
+        if not self.snaps.overwritten:
+            raise ControlError("There are no overwritten changes to put back.")
+        before, paths = self.snaps.overwritten
+        try:
+            done = self.snaps.restore_paths(before, paths)
+        except SnapshotError as exc:
+            raise ControlError(f"The files could not be restored: {exc}") from None
+        self.snaps.overwritten = None
+        if done:
+            files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
+            self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
+        return {"files": [{"status": s, "path": p} for s, p in done]}
 
     def branch(self, n: int) -> Path:
         """A new session holding this one up to the end of the turn the person's message number *n* started: the
@@ -1086,10 +1116,10 @@ class Controller:
             with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),
                                     "kind": "rewind", "users": n + 1}) + "\n")
-        (d / "messages.json").write_text(json.dumps(kept, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        (d / ".state" / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False
         copy.start()
@@ -1104,16 +1134,18 @@ class Controller:
 
     def image_file(self, raw: str) -> tuple[bytes, str]:
         """An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
-        and only from the working directory, the session or the temp directories, so a reply cannot put any other
-        file of the machine on the page."""
+        and only from the working directory, its Git worktrees, the session or the temp directories, so a reply
+        cannot put an unrelated file of the machine on the page."""
         import tempfile
+        from freehand import workbench
         from freehand.runtime.agent import image_mime
         from freehand.server import ApiError
-        workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+        workdir = Path(self.agent.cfg.get("workdir") or self.cwd).expanduser().resolve()
         path = Path(raw.removeprefix("file://")).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
         roots = {workdir.resolve(), self.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
-        if not any(path == r or r in path.parents for r in roots) or not path.is_file():
+        if (not path.is_file() or (not any(path == r or r in path.parents for r in roots)
+                                  and not workbench.in_related_worktree(workdir, path))):
             raise ApiError(404, "No such image here.")
         if path.stat().st_size > self.IMAGE_FILE_MAX:
             raise ApiError(413, "The image is too large to show.")
@@ -1136,8 +1168,12 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
-        if key == "reasoning_effort" and value not in ui.EFFORTS:
-            raise ControlError(f"The effort is one of {', '.join(ui.EFFORTS)}.")
+        if key == "reasoning_effort":
+            model = self.pending.get("model") or self.agent.cfg.get("model")
+            offered = session.model_efforts(self.agent.cfg, model)
+            if value not in offered:
+                raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
+                                   else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
@@ -1173,7 +1209,7 @@ class Controller:
             changes.update(session.model_changes(self.agent.cfg, value))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
-        (self.dir / "config.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(self.dir / "config.json", cfg)
         self.agent.cfg.update(changes)
         if key == "progress_updates":
             self.agent.load_prompt()
