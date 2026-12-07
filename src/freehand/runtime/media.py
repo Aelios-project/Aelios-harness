@@ -492,6 +492,32 @@ def part_digest(part: Any) -> Optional[str]:
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
+def image_digest_counts(value: Any) -> dict[str, int]:
+    """Count inline image parts by prepared-bytes digest, using fold_image_parts' traversal shape."""
+    counts: dict[str, int] = {}
+
+    def add(child: Any) -> None:
+        for digest, count in image_digest_counts(child).items():
+            counts[digest] = counts.get(digest, 0) + count
+
+    if isinstance(value, list):
+        for part in value:
+            if isinstance(part, dict) and part.get("type") in ("input_image", "image", "image_url"):
+                digest = part_digest(part)
+                if digest:
+                    counts[digest] = counts.get(digest, 0) + 1
+            elif isinstance(part, dict):
+                add(part)
+            elif isinstance(part, list):
+                add(part)
+    elif isinstance(value, dict):
+        for key in ("content", "output"):
+            child = value.get(key)
+            if isinstance(child, (dict, list)):
+                add(child)
+    return counts
+
+
 def folded_part(part: dict[str, Any], text: str) -> dict[str, Any]:
     """The same provider-neutral text block shape the image occupied."""
     kind = part.get("type")

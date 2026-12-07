@@ -24,6 +24,12 @@ All notable changes to Freehand are recorded here. The format follows
   /handoff -> /remember offline.
 
 ### Fixed
+- Automatic and overflow handoff now rebase current-turn image tracking, so an attached image or `read_image` result
+  from the same turn is folded to its placeholder instead of leaving base64 in the transcript.
+- Background automatic memory no longer makes the Controller report its own session lock as another window; new
+  messages and handoff/remember commands wait for the in-process sidechain instead of being rejected.
+- Headless `-p --resume` persists the every-N memory counter and runs a due remember pass synchronously before exit.
+- Memory panel entry updates enforce the same global-or-current-project scope boundary as entry creation.
 - Failed, cancelled and interrupted turns now fold prepared images to their stable placeholders before the next
   request, and `/handoff` refuses to fold a memory note without a real exchange.
 - Model memory tools and the `/remember` sidechain are confined to the session's `global` plus current project scope;

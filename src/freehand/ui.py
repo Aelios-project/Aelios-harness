@@ -3087,7 +3087,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                     renderer.emit({"type": "result", "status": "error", "summary": problem,
                                    "session": str(session_dir)})
                 return 2, ""
-            status, summary = agent.submit(message)       # leaves the session idle, for the next message
+            status, summary = agent.submit(message, background_memory=False)  # one-shot: flush a due every-N pass now
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except KeyboardInterrupt:
         renderer.settle(finished=False)

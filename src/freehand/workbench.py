@@ -365,6 +365,9 @@ class Workbench:
                 current = store.get_entry(str(entry_id))
                 require(current is not None and current["scope"] in ("global", scope),
                         "That entry is not in this conversation's memory scope.", 404)
+                if "scope" in patch:
+                    require(patch.get("scope") in ("global", scope),
+                            "An entry must use global or this project's scope.")
                 entry = store.update_entry(str(entry_id), patch, actor="user")
             else:
                 require(isinstance(patch.get("name"), str) and patch["name"].strip(),

@@ -846,6 +846,7 @@ class Agent:
         self._media_active = False
         self._media_records: list[dict[str, Any]] = []
         self._media_counter = 0
+        self._media_start = 0
         self._pic_filter = _media.PicSummaryFilter()
         self.job_store = _jobs.JobStore(session_id=self.h.name)   # no I/O until a command outlives its wait
         self._memory_store_instance: Any = None
@@ -861,6 +862,7 @@ class Agent:
         self._memory_idle_timer: Any = None
         self._memory_idle_generation = 0
         self._memory_auto_running = False
+        self._background_lock_held = False
         self._memory_auto_guard = threading.Lock()
         self._memory_every_pending = False
         self._memory_every_reason = ""
@@ -1185,6 +1187,11 @@ class Agent:
         with self._memory_auto_guard:
             self._memory_auto_running = False
 
+    @property
+    def background_lock_held(self) -> bool:
+        """True while this process's own background memory sidechain holds the session lock."""
+        return bool(self._background_lock_held)
+
     def _idle_remember(self, generation: int | None = None) -> None:
         if generation is not None and generation != self._memory_idle_generation:
             return
@@ -1200,6 +1207,7 @@ class Agent:
         reason = self._memory_every_reason if self._memory_every_pending else "idle"
         try:
             with self._session_lock():
+                self._background_lock_held = True
                 if self.closed or not self.h.is_dir() or self._memory_turn_active or self._sidechain_active:
                     return
                 self._memory_every_pending = False
@@ -1218,6 +1226,7 @@ class Agent:
             except OSError:
                 pass
         finally:
+            self._background_lock_held = False
             self._end_auto_memory()
 
     def _after_memory_turn(self, status: str, *, background: bool = True) -> None:
@@ -1246,6 +1255,7 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001 - the completed reply must not be rolled back
                         self.log(f"automatic memory skipped: {exc}")
                         self.journal("memory_remember_failed", reason="automatic", error=str(exc)[:1000])
+            self.meta["memory_turns_since"] = self._memory_turns_since
 
     # Compatibility/readability aliases for callers and tests.
     _inject_memory = _refresh_memory_context
@@ -1585,6 +1595,10 @@ class Agent:
             return False
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        try:
+            self._memory_turns_since = max(0, int(self.meta.get("memory_turns_since") or 0))
+        except (TypeError, ValueError):
+            self._memory_turns_since = 0
         p = self.h / "transcript.json"
         if p.exists():
             raw = p.read_bytes()
@@ -1978,6 +1992,7 @@ class Agent:
         write_json(archive, {"items": original})
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
         self.items = replacement
+        self._rebase_media_after_rewrite(int(prepared["cut"]))
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
@@ -2062,6 +2077,7 @@ class Agent:
 
             self.trace.edit(self.meta["turn"], "handoff", original, replacement)
             self.items = replacement
+            self._rebase_media_after_rewrite(int(prepared["cut"]))
             self.request_ends = []
             self.meta.pop("compaction_usage", None)
             new_context_est = _compaction.context_tokens(self)
@@ -2107,6 +2123,25 @@ class Agent:
         self._media_records = []
         self._media_counter = 0
         self._media_start = max(0, int(start))
+
+    def _rebase_media_after_rewrite(self, cut: int) -> None:
+        """Point current-turn image folding at the kept suffix after handoff/compaction replaces the prefix.
+
+        The rewrite is ``[summary_or_letter, *items[cut:]]``. Media records whose pictures were folded into the
+        summary/letter are dropped, keeping the newest records when the same picture appears again.
+        """
+        if not self._media_active:
+            return
+        cut = max(0, int(cut))
+        self._media_start = 1 + max(0, int(getattr(self, "_media_start", 0)) - cut)
+        counts = _media.image_digest_counts(self.items[self._media_start:])
+        kept: list[dict[str, Any]] = []
+        for record in reversed(self._media_records):
+            digest = str(record.get("digest") or "")
+            if counts.get(digest, 0) > 0:
+                kept.append(record)
+                counts[digest] -= 1
+        self._media_records = list(reversed(kept))
 
     def _remember_prepared(self, prepared: Any) -> dict[str, Any]:
         self._media_counter += 1
@@ -2502,9 +2537,13 @@ class Agent:
         self.save_transcript()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None,
-               clear_cancel: bool = True) -> tuple[str, str]:
+               clear_cancel: bool = True, *, background_memory: bool = True) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text)."""
+        text).
+
+        ``background_memory=False`` is for one-shot headless resumes: a due every-N memory pass runs synchronously
+        before this returns instead of being left to a daemon timer the process would outlive.
+        """
         with self._session_lock(wait_for_background=True):
             if clear_cancel:
                 self.reset_cancel()
@@ -2534,14 +2573,16 @@ class Agent:
                     self.save_transcript()
                 except Exception:  # noqa: BLE001 - never mask the turn's original failure
                     pass
-                self.schedule_auto_remember()
+                if background_memory:
+                    self.schedule_auto_remember()
                 raise
             self._memory_turn_active = False
             if status not in ("replied", "done") and self._media_active:
                 self._fold_current_turn("")
                 self.save_transcript()
-            self._after_memory_turn(status)
-            self.schedule_auto_remember()
+            self._after_memory_turn(status, background=background_memory)
+            if background_memory:
+                self.schedule_auto_remember()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":

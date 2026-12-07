@@ -370,6 +370,9 @@ class Controller:
         could not take the lock in the moment this one holds it."""
         if fcntl is None or self.busy:
             return False
+        # This process's own background memory sidechain holds the lock while it writes; that is not another window.
+        if getattr(self.agent, "background_lock_held", False):
+            return False
         try:
             fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
         except OSError:

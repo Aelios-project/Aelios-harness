@@ -10,7 +10,7 @@ import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text
-from freehand.runtime import compaction as c, handoff as h, providers
+from freehand.runtime import compaction as c, handoff as h, media, providers
 
 
 LETTER = """
@@ -418,5 +418,72 @@ def test_memory_note_alone_is_not_foldable_handoff_history(tmp_path):
         prepared = mod._handoff.prepare(agent.items, 1)
         assert prepared is not None
         assert any("old question" in json.dumps(item) for item in prepared["history"])
+    finally:
+        server.close()
+
+
+def test_automatic_handoff_rebases_current_turn_image_folding(tmp_path):
+    from test_media import png_bytes
+
+    image = png_bytes(24, 24)
+    key = media.key_for(image)
+    server = FakeResponses([
+        [say(LETTER)],
+        [say('Seen.<pic-summary n="1">A red square.</pic-summary>')],
+    ])
+    try:
+        agent, mod = make_agent(tmp_path, server.url,
+                                handoff={"threshold_tokens": 1, "keep_recent_tokens": 1})
+        status, _ = agent.submit("Look", [mod.image_part(image)])
+        assert status == "replied"
+        assert "input_image" in json.dumps(server.requests[1]["input"])  # the main model saw it
+        saved = transcript(agent.h)
+        assert "input_image" not in json.dumps(saved)
+        assert "base64" not in json.dumps(saved)
+        assert f"attached picture key={key}" in json.dumps(saved)
+        folds = [json.loads(line) for line in (agent.log_dir / "journal.jsonl").read_text().splitlines()
+                 if '"image_fold"' in line]
+        assert folds and folds[-1]["folded"] == 1
+    finally:
+        server.close()
+
+
+def test_overflow_handoff_keeps_read_image_inside_the_fold_range(tmp_path):
+    from test_media import png_bytes
+
+    image = png_bytes(30, 20)
+    path = tmp_path / "work" / "diagram.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image)
+    server = FakeResponses([
+        [say(LETTER)],
+        [call("read_image", 1, path_or_key=str(path), question="what shape?")],
+        [say('A diagram.<pic-summary n="1">A diagram.</pic-summary>')],
+    ])
+    try:
+        agent, mod = make_agent(tmp_path, server.url,
+                                handoff={"threshold_tokens": 10_000_000, "keep_recent_tokens": 1},
+                                harness_tools=True, keep_reasoning_items=False)
+        original = agent.call_model
+        main_calls = {"n": 0}
+
+        def call_model():
+            if agent._sidechain_active:
+                return original()
+            main_calls["n"] += 1
+            if main_calls["n"] == 1:
+                raise mod.ModelError(413, "context length exceeded")
+            return original()
+
+        agent.call_model = call_model
+        status, _ = agent.submit("Open the diagram")
+        assert status == "replied"
+        saved = transcript(agent.h)
+        assert "input_image" not in json.dumps(saved)
+        assert "base64" not in json.dumps(saved)
+        assert f"attached picture key={media.key_for(image)}" in json.dumps(saved)
+        folds = [json.loads(line) for line in (agent.log_dir / "journal.jsonl").read_text().splitlines()
+                 if '"image_fold"' in line]
+        assert folds and folds[-1]["folded"] == 1
     finally:
         server.close()

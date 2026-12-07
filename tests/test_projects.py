@@ -227,3 +227,15 @@ def test_memory_panel_requires_session_and_validates_scope(client, repo):
     assert "scope" in error["error"]
     assert client.request("/api/workbench/memory", {"session": sid, "target": "entry",
                                                      "id": "missing", "content": "x"})[0] == 404
+    status, made = client.request("/api/workbench/memory", {
+        "session": sid, "target": "entry", "name": "Mine", "content": "v1",
+        "scope": record["scope"]})
+    assert status == 200, made
+    status, error = client.request("/api/workbench/memory", {
+        "session": sid, "target": "entry", "id": made["id"], "content": "v2",
+        "scope": "project:someone-else"})
+    assert status == 400
+    assert "scope" in error["error"]
+    entry = client.hub.controller(sid).agent.memory_store().get_entry(made["id"])
+    assert entry["scope"] == record["scope"]
+    assert entry["content"] == "v1"

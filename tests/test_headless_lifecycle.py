@@ -49,3 +49,40 @@ def test_headless_run_injects_project_memory_archives_visible_turn_and_project_c
     assert "headless-done" in contents
     assert all("headless-core-marker" not in content for content in contents)
     store.close()
+
+
+def test_headless_resume_runs_due_every_n_remember_before_exit(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    vault = tmp_path / "vault"
+    session.save_setting("memory", {"vault": str(vault), "auto_archive": False,
+                                     "auto_remember": True, "remember_every": 2,
+                                     "remember_idle_s": 0})
+    srv = FakeResponses([[say("first done")], [say("second done")], [say("SKIP")]])
+    session.save_setting("api_base", srv.url)
+    session.set_trust(repo, True)
+    monkeypatch.chdir(repo)
+    sessions_root = session.sessions_dir()
+    before = set(sessions_root.iterdir()) if sessions_root.is_dir() else set()
+    try:
+        assert cli.main(["-p", "first task"]) == 0
+        created = [path for path in sessions_root.iterdir() if path not in before]
+        assert len(created) == 1
+        session_dir = created[0]
+        meta = json.loads((session_dir / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["memory_turns_since"] == 1
+        assert len(srv.requests) == 1
+
+        assert cli.main(["-p", "second task", "--resume", session_dir.name]) == 0
+        assert len(srv.requests) == 3                 # main turn plus the due memory sidechain
+        instruction = srv.requests[2]["input"][-1]["content"][0]["text"]
+        assert "Lightweight world-book directory" in instruction
+        assert "SKIP" in instruction
+        meta = json.loads((session_dir / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["memory_turns_since"] == 0
+        journal = [json.loads(line) for line in
+                   (session_dir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert any(row.get("kind") == "memory_remember" and row.get("reason") == "every 2 turns"
+                   for row in journal)
+    finally:
+        srv.close()

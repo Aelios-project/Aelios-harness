@@ -4,12 +4,14 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from fakes import FakeResponses, call, say
-from freehand import session
+from freehand import control, session
 from freehand.runtime import memory
 from freehand.runtime.agent import Agent
 
@@ -391,4 +393,48 @@ def test_remember_sidechain_cannot_read_or_write_another_project(tmp_path, monke
         assert store.get_entry(other["id"])["content"] == "do not touch"
         assert store.list_entries(scope="*")["total"] == 1
     finally:
+        server.close()
+
+
+def test_background_memory_lock_does_not_reject_controller_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([[say("after memory")]])
+    ctrl = None
+    release = threading.Event()
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": server.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(tmp_path / "vault"), "auto_archive": False,
+                       "auto_remember": True, "remember_idle_s": 180}})
+        ctrl = control.Controller(d, tmp_path / "work")
+        ctrl.agent.log_to_stderr = False
+        ctrl.agent.credentials = lambda force_refresh=False: (None, "none")
+        entered = threading.Event()
+
+        def blocking_remember(manual=True, *, reason="manual"):
+            entered.set()
+            assert release.wait(5)
+            return None
+
+        ctrl.agent.remember = blocking_remember
+        ctrl.agent._memory_has_activity = True
+        worker = threading.Thread(target=ctrl.agent._idle_remember, daemon=True)
+        worker.start()
+        assert entered.wait(5)
+        assert ctrl.agent.background_lock_held
+        assert ctrl.busy is False
+        assert ctrl.locked_elsewhere() is False
+        assert ctrl.send("queued behind memory") == "started"
+        release.set()
+        worker.join(5)
+        deadline = time.time() + 10
+        while ctrl.busy and time.time() < deadline:
+            time.sleep(0.01)
+        assert not ctrl.busy
+        assert any("queued behind memory" in json.dumps(request["input"]) for request in server.requests)
+        assert not any("another Freehand window" in json.dumps(event) for event in ctrl.buffer)
+    finally:
+        release.set()
+        if ctrl is not None:
+            ctrl.close()
         server.close()

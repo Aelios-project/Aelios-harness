@@ -330,7 +330,8 @@ The model can call `list_entries`, `recall`, `get_entry`, `search_chat`, `write_
 Writes are immediate, keep actor `ai` history, and update the Markdown vault. `/remember` asks the same model to save
 only durable decisions, preferences or pitfalls through an isolated sidechain. The same sidechain runs every six
 completed turns and after 180 idle seconds by default. A `SKIP` answer or a failed sidechain leaves the main transcript
-unchanged.
+unchanged. One-shot headless runs persist the every-N counter in the session and run a due pass synchronously before
+exit; the idle timer needs a long-lived CLI/TUI/web process.
 
 ### Credentials
 
