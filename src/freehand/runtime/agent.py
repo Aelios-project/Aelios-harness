@@ -859,7 +859,9 @@ class Agent:
         self._memory_turns_since = 0
         self._memory_has_activity = False
         self._memory_idle_timer: Any = None
+        self._memory_idle_generation = 0
         self._memory_auto_running = False
+        self.closed = False
         self._memory_last_writes = 0
         self.memory_timer_factory: Callable[[float, Callable[[], None]], Any] | None = None
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
@@ -1118,7 +1120,13 @@ class Agent:
                      text=result.text[:500])
         return result
 
+    def close(self) -> None:
+        """Stop work that must not outlive this session's owner."""
+        self.closed = True
+        self.cancel_idle_remember()
+
     def cancel_idle_remember(self) -> None:
+        self._memory_idle_generation += 1
         timer, self._memory_idle_timer = self._memory_idle_timer, None
         if timer is not None:
             try:
@@ -1129,14 +1137,19 @@ class Agent:
     _cancel_idle_remember = cancel_idle_remember
 
     @staticmethod
-    def _idle_timer_call(ref: Any) -> None:
+    def _idle_timer_call(ref: Any, generation: int | None = None) -> None:
         agent = ref()
         if agent is not None:
-            agent._idle_remember()
+            try:
+                agent._idle_remember(generation)
+            except Exception:  # noqa: BLE001 - a timer outlives neither its session nor its owner
+                pass
 
     def schedule_auto_remember(self, delay: float | None = None, *, timer_factory: Any = None) -> Any:
         """(Re)start the idle timer. Injectable timer/clock behavior keeps this deterministic in tests."""
         self.cancel_idle_remember()
+        if self.closed:
+            return None
         opts = self._memory_options()
         if not self._memory_enabled() or not self._memory_has_activity or opts.get("auto_remember") is not True:
             return None
@@ -1145,7 +1158,8 @@ class Agent:
             return None
         factory = timer_factory or self.memory_timer_factory or threading.Timer
         ref = weakref.ref(self)
-        callback = lambda ref=ref: Agent._idle_timer_call(ref)
+        generation = self._memory_idle_generation
+        callback = lambda ref=ref, generation=generation: Agent._idle_timer_call(ref, generation)
         timer = factory(seconds, callback)
         if hasattr(timer, "daemon"):
             timer.daemon = True
@@ -1155,17 +1169,20 @@ class Agent:
 
     _schedule_idle_remember = schedule_auto_remember
 
-    def _idle_remember(self) -> None:
+    def _idle_remember(self, generation: int | None = None) -> None:
+        if generation is not None and generation != self._memory_idle_generation:
+            return
         self._memory_idle_timer = None
         opts = self._memory_options()
-        if not self._memory_enabled() or opts.get("auto_remember") is not True:
+        if self.closed or not self.h.is_dir() or not self._memory_enabled() \
+                or opts.get("auto_remember") is not True:
             return
         if self._memory_turn_active or self._sidechain_active or self._memory_auto_running:
             return
         self._memory_auto_running = True
         try:
             with self._session_lock():
-                if self._memory_turn_active or self._sidechain_active:
+                if self.closed or not self.h.is_dir() or self._memory_turn_active or self._sidechain_active:
                     return
                 self.remember(manual=False, reason="idle")
         except SessionBusy:
@@ -1173,8 +1190,13 @@ class Agent:
         except Cancelled:
             pass
         except Exception as exc:  # noqa: BLE001
-            self.log(f"idle memory skipped: {exc}")
-            self.journal("memory_remember_failed", reason="idle", error=str(exc)[:1000])
+            if self.closed or not self.h.is_dir():
+                return
+            try:
+                self.log(f"idle memory skipped: {exc}")
+                self.journal("memory_remember_failed", reason="idle", error=str(exc)[:1000])
+            except OSError:
+                pass
         finally:
             self._memory_auto_running = False
 
@@ -1207,8 +1229,11 @@ class Agent:
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {msg}"
-        with open(self.log_dir / "harness.log", "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        try:
+            with open(self.log_dir / "harness.log", "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass  # a cleaned-up session must not turn a best-effort log into a thread exception
         if self.log_to_stderr:
             print(line, file=sys.stderr, flush=True)
         self.observe("log", message=msg)

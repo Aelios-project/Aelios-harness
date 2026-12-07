@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -179,6 +180,14 @@ class FakeTimer:
         self.cancelled = True
 
 
+def collect_timers(timers):
+    def factory(delay, callback):
+        timer = FakeTimer(delay, callback)
+        timers.append(timer)
+        return timer
+    return factory
+
+
 def test_idle_timer_reschedules_around_turns_and_never_runs_during_active_turn(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
     server = FakeResponses([[say("one")], [say("two")]])
@@ -210,6 +219,88 @@ def test_idle_timer_reschedules_around_turns_and_never_runs_during_active_turn(t
         assert timers[-1].cancelled
     finally:
         server.close()
+
+
+def test_agent_close_cancels_idle_timers_and_ignores_callbacks_already_queued(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    try:
+        agent = make_agent(tmp_path, server, memory={"auto_remember": True, "remember_every": 0,
+                                                     "remember_idle_s": 180, "auto_archive": False})
+        timers = []
+        agent.memory_timer_factory = collect_timers(timers)
+        agent._memory_has_activity = True
+        first = agent.schedule_auto_remember()
+        second = agent.schedule_auto_remember()
+        assert first.cancelled and agent._memory_idle_timer is second
+        calls = []
+        agent.remember = lambda manual=True, reason="manual": calls.append(reason)
+
+        first.callback()                         # already queued when cancel() ran: must not clear or run the new timer
+        assert calls == [] and agent._memory_idle_timer is second
+        agent.close()
+        assert agent.closed and second.cancelled and agent._memory_idle_timer is None
+        second.callback()                        # the same race after close
+        assert calls == []
+        assert agent.schedule_auto_remember() is None
+        assert agent.schedule_auto_remember(delay=1) is None
+        assert len(timers) == 2
+    finally:
+        server.close()
+
+
+def test_idle_timer_is_safe_after_its_session_directory_disappears(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    try:
+        agent = make_agent(tmp_path, server, memory={"auto_remember": True, "remember_every": 0,
+                                                     "remember_idle_s": 180, "auto_archive": False})
+        timers = []
+        agent.memory_timer_factory = collect_timers(timers)
+        agent._memory_has_activity = True
+        timer = agent.schedule_auto_remember()
+        calls = []
+        agent.remember = lambda manual=True, reason="manual": calls.append(reason)
+        shutil.rmtree(agent.h)
+        agent._idle_remember()                   # the direct path must not try to journal into a missing directory
+        timer.callback()                         # nor may the timer callback leak an unhandled exception
+        agent.log("session is gone")
+        assert calls == [] and agent._memory_auto_running is False
+    finally:
+        server.close()
+
+
+def test_server_close_and_session_delete_cancel_idle_timers(tmp_path, monkeypatch):
+    from freehand import server
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    (tmp_path / "work").mkdir()
+    httpd, hub = server.make_server(tmp_path / "work", 0)
+    try:
+        made = session.create(tmp_path / "work", interactive=True)
+        ctrl = hub.controller(made.name)
+        timers = []
+        ctrl.agent.memory_timer_factory = collect_timers(timers)
+        ctrl.agent.cfg["memory"].update({"enabled": True, "auto_remember": True, "remember_idle_s": 180})
+        ctrl.agent._memory_has_activity = True
+        timer = ctrl.agent.schedule_auto_remember()
+        assert timer.started and not ctrl.closed and not ctrl.agent.closed
+
+        httpd.server_close()
+        assert ctrl.closed and ctrl.agent.closed
+        assert timer.cancelled and ctrl.agent._memory_idle_timer is None
+
+        other = session.create(tmp_path / "work", interactive=True)
+        removed = hub.controller(other.name)
+        removed.agent.memory_timer_factory = collect_timers(timers)
+        removed.agent.cfg["memory"].update({"enabled": True, "auto_remember": True, "remember_idle_s": 180})
+        removed.agent._memory_has_activity = True
+        deleted_timer = removed.agent.schedule_auto_remember()
+        hub.remove(other.name)
+        assert removed.closed and removed.agent.closed and deleted_timer.cancelled
+        assert not other.exists()
+    finally:
+        httpd.server_close()
 
 
 def test_manual_tui_and_web_remember_commands_do_not_submit_a_message(tmp_path, monkeypatch):

@@ -24,6 +24,10 @@ All notable changes to Freehand are recorded here. The format follows
   /handoff -> /remember offline.
 
 ### Fixed
+- Idle memory timers are cancelled when a session's controller or server closes, and late callbacks safely do nothing
+  if their session directory has already been removed.
+- The local web server accepts the page's simultaneous script and style requests reliably, avoiding partially loaded
+  pages after a reload under load.
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before
   the request finishes.
 

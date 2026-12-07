@@ -849,6 +849,14 @@ class Controller:
         if snap is not None:
             snap.wait()
 
+    def close(self) -> None:
+        """Release what this controller owns. Safe to call more than once."""
+        self.closed = True
+        self.agent.close()
+        self.suggestions.cancel()
+        if self.tail:
+            self.tail.set()
+
     def idle(self) -> None:
         if self.busy:
             raise ControlError("This waits until the model is done.")

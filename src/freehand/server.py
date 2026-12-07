@@ -34,6 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+_sys = sys  # tests replace module-level sys to emulate another platform; lifecycle code keeps the real one
+
 from freehand import __version__, export, mcp, modelicons, projects, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.runtime import auth, providers
@@ -602,8 +604,7 @@ class Hub:
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
-        c.suggestions.cancel()
+        c.close()
         with self.lock:
             self.controllers.pop(sid, None)
         trash = auth.home() / "trash"
@@ -706,6 +707,17 @@ def unexpected(exc: Exception) -> dict[str, Any]:
     return {"error": "Something went wrong in Freehand's local service. Try again; if it happens again, Service "
                      "health in Settings has diagnostics to copy.",
             "detail": f"{exc.__class__.__name__}: {exc}"[:2000], "code": "error"}
+
+
+class FreehandHTTPServer(ThreadingHTTPServer):
+    # The page loads its scripts and styles together. The stdlib default backlog of 5 can refuse some of those
+    # connections under load, leaving a partially initialized page after a reload.
+    request_queue_size = 64
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(_sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return  # the browser went away, or replaced this request while navigating
+        super().handle_error(request, client_address)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1260,14 +1272,13 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd = FreehandHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
 
     def close_workbench() -> None:
         for controller in list(hub.controllers.values()):
-            controller.closed = True
-            controller.suggestions.cancel()
+            controller.close()
         hub.workbench.close()
         close()
 
