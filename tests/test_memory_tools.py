@@ -1,0 +1,136 @@
+"""Native memory settings and the coding model's world-book tools."""
+from __future__ import annotations
+
+import json
+
+from fakes import FakeResponses, make_session, say
+from freehand import session
+from freehand.runtime import memory
+from freehand.runtime.agent import Agent, tool_specs
+
+
+def test_memory_defaults_are_opt_in_for_runtime_and_enabled_for_real_sessions(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    assert memory.DEFAULTS["enabled"] is False
+    assert memory.DEFAULTS["auto_archive"] is False and memory.DEFAULTS["auto_remember"] is False
+    cfg = session.new_config(tmp_path, interactive=True)
+    assert cfg["memory"] == {**memory.SESSION_DEFAULTS, "vault": str(home / "memory")}
+    assert cfg["memory"]["context_budget"] == 6000
+    assert cfg["memory"]["remember_every"] == 6 and cfg["memory"]["remember_idle_s"] == 180
+    custom = session.new_config(tmp_path, interactive=True,
+                                overrides={"memory": {"vault": str(tmp_path / "lite"), "auto_remember": False}})
+    assert custom["memory"]["vault"] == str(tmp_path / "lite")
+    assert custom["memory"]["enabled"] is True and custom["memory"]["auto_remember"] is False
+    disabled = session.new_config(tmp_path, interactive=True, overrides={"memory": {"enabled": False}})
+    assert disabled["memory"]["enabled"] is False
+    assert [spec["name"] for spec in tool_specs("someone")] == ["bash"]
+    assert [spec["name"] for spec in tool_specs("someone", harness_tools=True)] == [
+        "bash", "job", "read_image"]
+    assert [spec["name"] for spec in tool_specs("someone", harness_tools=True, memory_tools=True)] == [
+        "bash", "job", "read_image", "list_entries", "recall", "get_entry", "search_chat", "write_entry",
+        "edit_entry", "edit_core"]
+    assert [spec["name"] for spec in memory.tool_specs()] == list(memory.TOOL_NAMES)
+
+
+def test_actual_session_agent_exposes_memory_tools_and_native_calls(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    vault = tmp_path / "vault"
+    srv = FakeResponses([[say("ok")]])
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": srv.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(vault), "auto_remember": False},
+        })
+        agent = Agent(d)
+        agent.log_to_stderr = False
+        agent.start()
+        agent.credentials = lambda force_refresh=False: (None, "none")
+        assert [spec["name"] for spec in agent.tools][-7:] == list(memory.TOOL_NAMES)
+        made = json.loads(agent.tool_memory("write_entry", {
+            "name": "部署约定", "content": "使用 uv run pytest", "keywords": ["部署", "pytest"],
+            "scope": "project:demo", "refs": ["file:pyproject.toml:1"],
+        }))
+        entry = made["data"]["entry"]
+        assert entry["scope"] == "project:demo" and entry["refs"] == ["file:pyproject.toml:1"]
+        assert entry["file"] == "entries/部署约定.md" and made["data"]["history_id"]
+        assert (vault / "entries" / "部署约定.md").exists()
+        store = agent.memory_store()
+        assert store.entry_history(entry["id"])[0]["actor"] == "ai"
+        listed = json.loads(agent.tool_memory("list_entries", {"scope": "project:demo"}))
+        assert listed["data"]["total"] == 1 and listed["data"]["entries"][0]["id"] == entry["id"]
+        full = json.loads(agent.tool_memory("get_entry", {"id": entry["id"]}))
+        assert full["data"]["entry"]["content"] == "使用 uv run pytest"
+        recalled = json.loads(agent.tool_memory("recall", {"query": "部署", "compact": True}))
+        assert recalled["data"]["entries"][0]["preview"] == "使用 uv run pytest"
+        edited = json.loads(agent.tool_memory("edit_entry", {
+            "id": entry["id"], "content": "使用 uv run pytest -q", "priority": 10}))
+        assert edited["data"]["entry"]["content"] == "使用 uv run pytest -q"
+        core = json.loads(agent.tool_memory("edit_core", {"content": "# 长期偏好\n", "reason": "test"}))
+        assert core["data"]["changed"] is True
+        assert (vault / "core.md").read_text(encoding="utf-8") == "# 长期偏好\n"
+        assert store.core_history()[0]["actor"] == "ai"
+    finally:
+        srv.close()
+
+
+def test_scope_injection_is_single_stable_note_and_not_a_keyword_source(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    store.edit_core(content="global core", actor="user")
+    store.create_entry({"name": "global", "content": "always global", "constantActive": True,
+                        "scope": "global"}, actor="user")
+    store.create_entry({"name": "project", "content": "project only", "keywords": ["部署"],
+                        "scope": "project:demo"}, actor="user")
+    store.create_entry({"name": "other", "content": "other only", "constantActive": True,
+                        "scope": "project:other"}, actor="user")
+    store.close()
+    srv = FakeResponses([[say("done")]])
+    try:
+        d = session.create(tmp_path / "work", interactive=True, overrides={
+            "api_base": srv.url, "api_key_env": None, "project_scope": "project:demo",
+            "memory": {"vault": str(vault), "auto_remember": False, "auto_archive": False},
+        })
+        agent = Agent(d)
+        agent.log_to_stderr = False
+        agent.start()
+        agent.items = [agent.provider.user([{"type": "input_text", "text": "继续部署"}])]
+        assert agent.refresh_memory_context() is True
+        notes = [item for item in agent.items if "aelios-memory" in json.dumps(item)]
+        assert len(notes) == 1
+        note = notes[0]["content"][0]["text"]
+        assert "global core" in note and "project only" in note and "other only" not in note
+        before = json.dumps(agent.items)
+        assert agent.refresh_memory_context() is False
+        assert json.dumps(agent.items) == before
+
+        store = memory.MemoryStore(vault)
+        store.create_entry({"name": "new", "content": "newly relevant", "keywords": ["继续部署"],
+                            "scope": "project:demo"}, actor="user")
+        store.close()
+        assert agent.refresh_memory_context() is True
+        notes = [item for item in agent.items if "aelios-memory" in json.dumps(item)]
+        assert len(notes) == 1 and "newly relevant" in notes[0]["content"][0]["text"]
+        # The injected note is harness material, not a user/assistant archive source.
+        assert all("aelios-memory" not in item["content"]
+                   for item in memory.dehydrate_items(agent.items))
+    finally:
+        srv.close()
+
+
+def test_global_scope_fallback_and_tools_are_absent_when_memory_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    h = make_session(tmp_path, "http://127.0.0.1:1", harness_tools=True,
+                     memory={"enabled": True, "vault": str(tmp_path / "v")})
+    agent = Agent(h)
+    agent.load_config()
+    assert agent._memory_scope() == "global"
+    assert [spec["name"] for spec in agent.tools][-7:] == list(memory.TOOL_NAMES)
+    h2 = make_session(tmp_path / "two", "http://127.0.0.1:1", harness_tools=True)
+    plain = Agent(h2)
+    plain.load_config()
+    assert plain.memory_store() is None
+    assert [spec["name"] for spec in plain.tools] == ["bash", "job", "read_image"]

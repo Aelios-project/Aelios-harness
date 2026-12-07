@@ -43,6 +43,7 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -62,6 +63,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import shellenv as _shellenv
     from . import calltrace as _trace
     from . import media as _media
+    from . import memory as _memory
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -74,6 +76,7 @@ except ImportError:                    # run as a script (container mode): its o
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import media as _media  # noqa: E402
+    import memory as _memory  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -220,6 +223,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "keep_reasoning_items": True,
     "compaction": dict(_compaction.DEFAULTS),
     "handoff": dict(_handoff.DEFAULTS),
+    "memory": dict(_memory.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
     "harness_tools": False,
@@ -286,8 +290,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", harness_tools: bool = False) -> list[dict[str, Any]]:
-    """Model tools. Runtime-only sessions keep the one bash tool; coding sessions also get job and read_image."""
+def tool_specs(user: str = "root", harness_tools: bool = False,
+               memory_tools: bool = False) -> list[dict[str, Any]]:
+    """Model tools. Runtime-only sessions keep one bash; coding sessions add job/read_image and native memory."""
     specs = _tool_specs(user, harness_tools=harness_tools)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
@@ -351,6 +356,8 @@ def tool_specs(user: str = "root", harness_tools: bool = False) -> list[dict[str
                 "additionalProperties": False,
             },
         })
+        if memory_tools:
+            specs.extend(_memory.tool_specs())
     return specs
 
 
@@ -451,7 +458,9 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",)}
+REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
+                 "recall": ("query",), "get_entry": ("id",), "search_chat": ("query",),
+                 "edit_entry": ("id",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -839,6 +848,20 @@ class Agent:
         self._media_counter = 0
         self._pic_filter = _media.PicSummaryFilter()
         self.job_store = _jobs.JobStore(session_id=self.h.name)   # no I/O until a command outlives its wait
+        self._memory_store_instance: Any = None
+        self._memory_store_key: str | None = None
+        self._memory_note = ""
+        self._memory_lock = threading.RLock()
+        self._memory_turn_active = False
+        self._memory_turn_messages: list[dict[str, Any]] = []
+        self._memory_turn_started_at = ""
+        self._memory_turn_archived = False
+        self._memory_turns_since = 0
+        self._memory_has_activity = False
+        self._memory_idle_timer: Any = None
+        self._memory_auto_running = False
+        self._memory_last_writes = 0
+        self.memory_timer_factory: Callable[[float, Callable[[], None]], Any] | None = None
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
@@ -860,7 +883,326 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user, harness_tools=bool(self.cfg.get("harness_tools")))
+        return tool_specs(self.user, harness_tools=bool(self.cfg.get("harness_tools")),
+                          memory_tools=self._memory_enabled())
+
+    # ---- native Aelios Lite memory ------------------------------------------------------------------------------ #
+    def _memory_options(self) -> dict[str, Any]:
+        return _memory.settings(self.cfg)
+
+    def _memory_enabled(self) -> bool:
+        return self._memory_options().get("enabled") is True
+
+    def _memory_scope(self) -> str:
+        scope = self.cfg.get("project_scope")
+        return scope.strip() if isinstance(scope, str) and scope.strip() else "global"
+
+    def memory_store(self) -> Any:
+        """The session's native Lite store, created lazily. Disabled memory stays completely inert."""
+        if not self._memory_enabled():
+            return None
+        root = _memory.vault_path(self.cfg, _auth.home())
+        key = str(root)
+        if self._memory_store_instance is not None and self._memory_store_key == key:
+            return self._memory_store_instance
+        try:
+            store = _memory.MemoryStore(root)
+        except Exception as exc:  # noqa: BLE001 - a memory problem must not stop the coding turn
+            self.log(f"memory unavailable at {root}: {exc}")
+            self.journal("memory_error", error=str(exc)[:1000], vault=str(root))
+            return None
+        self._memory_store_instance, self._memory_store_key = store, key
+        return store
+
+    get_memory_store = memory_store
+
+    def _memory_item_text(self, item: dict[str, Any]) -> str:
+        content = item.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n\n".join(str(part.get("text")) for part in content
+                               if isinstance(part, dict) and isinstance(part.get("text"), str))
+        return ""
+
+    def _memory_note_indices(self) -> list[int]:
+        found = []
+        for index, item in enumerate(self.items):
+            if item.get("role") == "assistant":
+                continue
+            text = self._memory_item_text(item)
+            if text.startswith(_memory.MEMORY_MARKER) and text.endswith("</aelios-memory>"):
+                found.append(index)
+        return found
+
+    def _refresh_memory_context(self) -> bool:
+        """Inject at most one stable memory note; return whether the transcript changed."""
+        store = self.memory_store()
+        if store is None:
+            return False
+        try:
+            store.sync()
+            recent = [message["content"] for message in _memory.dehydrate_items(self.items)]
+            result = store.assemble_context(
+                recent_text=recent, budget=self._memory_options().get("context_budget", 6000),
+                scope=self._memory_scope())
+            note = (_memory.format_context(result)
+                    if str(result.get("core") or "").strip() or result.get("entries") else "")
+        except Exception as exc:  # noqa: BLE001 - memory never blocks the model call
+            self.log(f"memory context skipped: {exc}")
+            return False
+        indices = self._memory_note_indices()
+        existing = ""
+        if indices:
+            existing = self._memory_item_text(self.items[indices[0]])
+        if len(indices) == 1 and existing == note:
+            self._memory_note = note
+            return False
+        if not note and not indices:
+            self._memory_note = ""
+            return False
+        replacement = self.provider.note(note) if note else None
+        for index in reversed(indices):
+            del self.items[index]
+        if replacement is not None:
+            # Keep an existing note in its cache-friendly position; append it on first injection.
+            at = indices[0] if indices and indices[0] <= len(self.items) else len(self.items)
+            self.items.insert(at, replacement)
+        self._memory_note = note
+        self.context_est = None
+        self.journal("memory_context", entries=[item["entry"]["id"] for item in result.get("entries", [])],
+                     dropped=result.get("dropped", []), scope=self._memory_scope())
+        self.save_transcript()
+        return True
+
+    refresh_memory_context = _refresh_memory_context
+
+    def _capture_memory_message(self, role: str, text: Any, timestamp: str | None = None) -> None:
+        content = _memory.strip_context_block(_memory.dehydrate_message_content(text)).strip()
+        if not content:
+            return
+        self._memory_turn_messages.append({"role": role, "content": content,
+                                           "timestamp": timestamp or _memory.now_iso()})
+
+    def _begin_memory_turn(self, text: Any) -> None:
+        self._memory_turn_messages = []
+        self._memory_turn_started_at = _memory.now_iso()
+        self._memory_turn_archived = False
+        self._memory_has_activity = True
+        self._capture_memory_message("user", text, self._memory_turn_started_at)
+
+    def archive_turn(self, messages: list[dict[str, Any]] | None = None, *,
+                     timestamp: str | None = None, conversation_id: str | None = None) -> dict[str, Any] | None:
+        """Archive one completed turn's visible text. Failure is journaled, never raised."""
+        if not self._memory_enabled():
+            return None
+        store = self.memory_store()
+        if store is None:
+            return None
+        source = messages if messages is not None else self._memory_turn_messages
+        prepared = []
+        for message in source:
+            if not isinstance(message, dict):
+                continue
+            content = _memory.dehydrate_message_content(message.get("content"))
+            if not content or message.get("role") not in ("user", "assistant"):
+                continue
+            item = {"role": message["role"], "content": content}
+            stamp = timestamp or message.get("timestamp")
+            if stamp:
+                item["timestamp"] = stamp
+            prepared.append(item)
+        if not prepared:
+            return None
+        try:
+            result = store.log_conversation(prepared, conversation_id=conversation_id or self.h.name)
+            self.journal("memory_archive", conversation_id=result["conversationId"],
+                         saved=result["saved"], skipped=result["skipped"],
+                         messages=len(prepared))
+            return result
+        except Exception as exc:  # noqa: BLE001 - the reply is already complete; archiving is best effort
+            self.log(f"memory archive failed: {exc}")
+            self.journal("memory_archive_failed", error=str(exc)[:1000])
+            return None
+
+    def _remember_directory(self, store: Any) -> list[dict[str, Any]]:
+        scope = self._memory_scope()
+        page = store.list_entries(scope=scope, include_disabled=False, limit=100)
+        return [{"id": entry["id"], "name": entry["name"], "scope": entry["scope"],
+                 "keywords": entry["keywords"], "refs": entry["refs"],
+                 "file": store.vault.entry_file_path(entry)} for entry in page["entries"]]
+
+    def remember(self, manual: bool = True, *, reason: str = "manual") -> Any:
+        """Ask the same model to write durable memory through an isolated tool-capable sidechain."""
+        if self._memory_turn_active:
+            if manual:
+                raise RuntimeError("wait for the current turn to finish before remembering")
+            return _sidechain.Result(status="busy", error="a main turn is active")
+        if self._sidechain_active or self._summary_request is not None:
+            if manual:
+                raise RuntimeError("another model sidechain is already running")
+            return _sidechain.Result(status="busy", error="another sidechain is active")
+        if not self._memory_enabled():
+            return _sidechain.Result(status="disabled", error="memory is not enabled for this session")
+        store = self.memory_store()
+        if store is None:
+            return _sidechain.Result(status="error", error="the memory vault is unavailable")
+        if manual:
+            try:
+                with self._session_lock():
+                    return self._remember_sidechain(store, reason=reason)
+            except Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return _sidechain.Result(status="error", error=str(exc))
+        return self._remember_sidechain(store, reason=reason)
+
+    def _remember_sidechain(self, store: Any, *, reason: str) -> Any:
+        try:
+            store.sync()
+        except Exception as exc:  # noqa: BLE001
+            return _sidechain.Result(status="error", error=f"the memory vault could not be read: {exc}")
+        directory = self._remember_directory(store)
+        scope = self._memory_scope()
+        instruction = (
+            "Review the conversation above for durable long-term memory. Is there any long-term decision, "
+            "user preference, project convention, or hard-won pitfall worth writing to core.md or the current "
+            "project's world book? Most of the time there is nothing worth saving: in that case reply exactly SKIP.\n"
+            f"The current memory scope is {scope}. Use that scope for project-specific entries; use global only for "
+            "facts that apply everywhere. Add refs to exact files, symbols, chat messages, or other evidence when "
+            "available. Avoid duplicating an existing entry; edit it instead of creating a near-copy.\n"
+            "Lightweight world-book directory (JSON):\n" + json.dumps(directory, ensure_ascii=False) + "\n"
+            "You may call list_entries, get_entry, write_entry, edit_entry, and edit_core. Do not call any other "
+            "tool. Write only if there is lasting value; otherwise finish with SKIP."
+        )
+        tools = [spec for spec in _memory.tool_specs() if spec.get("name") in _memory.REMEMBER_TOOL_NAMES]
+        state = store.snapshot_state()
+        writes = 0
+
+        def execute(name: str, args: dict[str, Any]) -> str:
+            nonlocal writes
+            if name not in _memory.REMEMBER_TOOL_NAMES:
+                return f"{name}: not available in the memory sidechain"
+            if name == "write_entry" and not args.get("scope") and scope != "global":
+                args = {**args, "scope": scope}
+            payload = _memory.call_tool(store, name, args)
+            if name in ("write_entry", "edit_entry", "edit_core"):
+                writes += 1
+            return json.dumps(payload, ensure_ascii=False)
+
+        self.observe("memory_remember_start", reason=reason, scope=scope)
+        try:
+            result = _sidechain.run(
+                self, instruction, tools=tools, allowed_tools=_memory.REMEMBER_TOOL_NAMES,
+                executor=execute, purpose="remember", max_tool_rounds=8, max_tool_calls=16)
+        except Cancelled:
+            store.restore_state(state)
+            state["db"].close()
+            self.journal("memory_remember", reason=reason, status="cancelled")
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed sidechain must leave both stores untouched
+            store.restore_state(state)
+            state["db"].close()
+            self.journal("memory_remember_failed", reason=reason, error=str(exc)[:1000])
+            return _sidechain.Result(status="error", error=str(exc))
+        if not result.ok:
+            store.restore_state(state)
+            self.journal("memory_remember_failed", reason=reason, status=result.status,
+                         error=result.error[:1000], rolled_back=writes)
+        else:
+            self.journal("memory_remember", reason=reason, status=result.status, writes=writes,
+                         entries=len(directory), text=result.text[:500])
+        state["db"].close()
+        self._memory_last_writes = writes if result.ok else 0
+        self.observe("memory_remember", reason=reason, status=result.status, writes=self._memory_last_writes,
+                     text=result.text[:500])
+        return result
+
+    def cancel_idle_remember(self) -> None:
+        timer, self._memory_idle_timer = self._memory_idle_timer, None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    _cancel_idle_remember = cancel_idle_remember
+
+    @staticmethod
+    def _idle_timer_call(ref: Any) -> None:
+        agent = ref()
+        if agent is not None:
+            agent._idle_remember()
+
+    def schedule_auto_remember(self, delay: float | None = None, *, timer_factory: Any = None) -> Any:
+        """(Re)start the idle timer. Injectable timer/clock behavior keeps this deterministic in tests."""
+        self.cancel_idle_remember()
+        opts = self._memory_options()
+        if not self._memory_enabled() or not self._memory_has_activity or opts.get("auto_remember") is not True:
+            return None
+        seconds = float(opts.get("remember_idle_s") or 0) if delay is None else float(delay)
+        if seconds <= 0:
+            return None
+        factory = timer_factory or self.memory_timer_factory or threading.Timer
+        ref = weakref.ref(self)
+        callback = lambda ref=ref: Agent._idle_timer_call(ref)
+        timer = factory(seconds, callback)
+        if hasattr(timer, "daemon"):
+            timer.daemon = True
+        self._memory_idle_timer = timer
+        timer.start()
+        return timer
+
+    _schedule_idle_remember = schedule_auto_remember
+
+    def _idle_remember(self) -> None:
+        self._memory_idle_timer = None
+        opts = self._memory_options()
+        if not self._memory_enabled() or opts.get("auto_remember") is not True:
+            return
+        if self._memory_turn_active or self._sidechain_active or self._memory_auto_running:
+            return
+        self._memory_auto_running = True
+        try:
+            with self._session_lock():
+                if self._memory_turn_active or self._sidechain_active:
+                    return
+                self.remember(manual=False, reason="idle")
+        except SessionBusy:
+            pass
+        except Cancelled:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"idle memory skipped: {exc}")
+            self.journal("memory_remember_failed", reason="idle", error=str(exc)[:1000])
+        finally:
+            self._memory_auto_running = False
+
+    def _after_memory_turn(self, status: str) -> None:
+        if status not in ("replied", "done"):
+            return
+        self._memory_turn_archived = True
+        if self._memory_options().get("auto_archive") is True:
+            self.archive_turn()
+        opts = self._memory_options()
+        every = int(opts.get("remember_every") or 0)
+        if opts.get("auto_remember") is True and every > 0:
+            self._memory_turns_since += 1
+            if self._memory_turns_since >= every:
+                self._memory_turns_since = 0
+                try:
+                    self.remember(manual=False, reason=f"every {every} turns")
+                except Cancelled:
+                    self.reset_cancel()
+                    self.journal("memory_remember", reason="automatic", status="cancelled")
+                except Exception as exc:  # noqa: BLE001 - the completed reply must not be rolled back
+                    self.log(f"automatic memory skipped: {exc}")
+                    self.journal("memory_remember_failed", reason="automatic", error=str(exc)[:1000])
+
+    # Compatibility/readability aliases for callers and tests.
+    _inject_memory = _refresh_memory_context
+    _archive_turn = archive_turn
+    _auto_remember = _after_memory_turn
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -1015,6 +1357,7 @@ class Agent:
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
             _handoff.validate(data.get("handoff"))
+            _memory.validate(data.get("memory"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
@@ -1999,6 +2342,14 @@ class Agent:
         except (TypeError, ValueError):
             return "job: invalid job arguments; expected action, job_id, and integer offset/cursor/limit"
 
+    def tool_memory(self, name: str, args: dict[str, Any]) -> str:
+        """Native Aelios Lite world-book/archive tool. The same store is used by the UI and sidechain."""
+        store = self.memory_store()
+        if store is None:
+            raise RuntimeError("memory is not enabled or its vault is unavailable")
+        store.sync()
+        return json.dumps(_memory.call_tool(store, name, args), ensure_ascii=False)
+
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
@@ -2087,7 +2438,18 @@ class Agent:
             self.journal("user", text=text, images=len(images))
             self.meta["status"] = "running"
             self.save_transcript()
-            status, summary = self.run_turn(interactive=True)
+            self.cancel_idle_remember()
+            self._begin_memory_turn(text)
+            self._memory_turn_active = True
+            try:
+                status, summary = self.run_turn(interactive=True)
+            except BaseException:
+                self._memory_turn_active = False
+                self.schedule_auto_remember()
+                raise
+            self._memory_turn_active = False
+            self._after_memory_turn(status)
+            self.schedule_auto_remember()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -2131,6 +2493,8 @@ class Agent:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
+                if interactive:
+                    self._capture_memory_message("user", text)
             m["turn"] += 1
             handoff_enabled = _handoff.settings(self.cfg)["enabled"]
             if not overflow_compacted:
@@ -2148,6 +2512,8 @@ class Agent:
                     self.append_note(note)
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
+            if interactive:
+                self._refresh_memory_context()
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
@@ -2251,6 +2617,8 @@ class Agent:
             display_reply = _media.without_pic_summaries(reply)
             if reply:
                 self.journal("assistant", text=display_reply)
+                if interactive:
+                    self._capture_memory_message("assistant", display_reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
             for k, call in enumerate(calls, 1):
@@ -2276,6 +2644,8 @@ class Agent:
                             result = self.tool_job(args)
                         elif name == "read_image" and self.cfg.get("harness_tools"):
                             result, attachment = self.tool_read_image(args)
+                        elif name in _memory.TOOL_NAMES and self.cfg.get("harness_tools") and self._memory_enabled():
+                            result = self.tool_memory(name, args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:

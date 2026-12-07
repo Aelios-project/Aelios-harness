@@ -54,6 +54,7 @@ COMMAND_GROUPS = [
         "/context": "open the model's editable transcript in $EDITOR",
         "/handoff": "write a handoff letter and keep recent complete turns",
         "/compact": "alias for /handoff",
+        "/remember": "ask the same model to save durable decisions, preferences and pitfalls",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
     }),
@@ -2354,6 +2355,8 @@ class Interactive:
                 self.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
         elif cmd in ("/handoff", "/compact"):
             self.handoff()
+        elif cmd == "/remember":
+            self.remember()
         elif cmd == "/skills":
             found = session.skills(self.cwd, self.agent.cfg.get("project_instructions", True) is not False)
             grid = Table.grid(padding=(0, 2))
@@ -2416,6 +2419,31 @@ class Interactive:
             self.say("Handoff stopped; the conversation is unchanged.", "warn")
         elif not ok:
             self.say("Handoff did not change the conversation.", "dim")
+
+    def remember(self) -> None:
+        """Run /remember through the isolated same-model memory sidechain."""
+        self.agent.reset_cancel()
+        try:
+            done, result = self.wait("Checking for durable memory", lambda: self.agent.remember(manual=True))
+        except Cancelled:
+            self.say("Memory check cancelled; the conversation is unchanged.", "warn")
+            return
+        if not done:
+            self.agent.cancel()
+            self.say("Memory check stopped; the conversation is unchanged.", "warn")
+        else:
+            ok = getattr(result, "ok", result)
+            text = str(getattr(result, "text", "") or "")
+            writes = int(getattr(self.agent, "_memory_last_writes", 0) or 0)
+            if not ok:
+                self.say("Memory check did not finish; the conversation is unchanged.", "warn")
+            elif writes:
+                self.say(f"Memory updated: {writes} write{'s' if writes != 1 else ''}.", "ok")
+            elif text.strip().upper() == "SKIP":
+                self.say("Nothing worth remembering this time.", "dim")
+            else:
+                self.say("Memory checked; no changes were needed.", "dim")
+        self.refresh()
 
     def permissions(self) -> dict[str, Any]:
         """The boundary this session runs in, for a session that takes its place (/new, a new sign-in)."""

@@ -21,7 +21,7 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-from freehand.runtime import auth, handoff, providers
+from freehand.runtime import auth, handoff, memory, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -43,7 +43,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
-                 "next_question",
+                 "next_question", "memory",
                  "context_window", "max_output_tokens", "model_options")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -145,6 +145,7 @@ def read_settings() -> dict[str, Any]:
     try:
         validate(data.get("compaction"))
         handoff.validate(data.get("handoff"))
+        memory.validate(data.get("memory"))
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -434,6 +435,12 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     saved_handoff = saved_handoff if isinstance(saved_handoff, dict) else {}
     config["handoff"] = {**handoff.DEFAULTS, **saved_handoff,
                          "enabled": saved_handoff.get("enabled", True)}
+    saved_memory = config.get("memory")
+    saved_memory = saved_memory if isinstance(saved_memory, dict) else {}
+    memory_defaults = memory.session_defaults(auth.home())
+    config["memory"] = {**memory_defaults, **saved_memory}
+    if not config["memory"].get("vault"):
+        config["memory"]["vault"] = memory_defaults["vault"]
     return config
 
 

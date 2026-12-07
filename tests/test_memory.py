@@ -1,0 +1,286 @@
+"""Native Aelios Lite compatible vault, search, context and dehydrated archive."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from freehand.runtime import memory
+
+
+def make_store(tmp_path: Path, name: str = "vault") -> memory.MemoryStore:
+    return memory.MemoryStore(tmp_path / name)
+
+
+def test_schema_matches_lite_migrations_and_reopens_without_reapplying_alters(tmp_path):
+    store = make_store(tmp_path)
+    assert [row[0] for row in store.conn.execute("SELECT filename FROM schema_migrations ORDER BY filename")] == [
+        "0001_init.sql", "0002_fix_entries_fts_trigger.sql", "0003_clear_chat_fingerprints.sql",
+        "0004_entry_scope_and_refs.sql",
+    ]
+    columns = [row[1] for row in store.conn.execute("PRAGMA table_info(entries)")]
+    assert columns[-2:] == ["scope", "refs"]
+    assert set(columns) >= {"id", "name", "content", "keywords", "constant_active", "created_at", "hit_count"}
+    for table in ("core_document", "entries", "history", "chat_messages", "entries_fts", "chat_messages_fts"):
+        assert store.conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+    trigger = store.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'entries_fts_au'").fetchone()[0]
+    assert "AFTER UPDATE OF name, content, keywords ON entries" in trigger
+    core = store.edit_core(content="# Core\n", actor="user")["core"]
+    assert core["content"] == "# Core\n"
+
+    # Simulate a Lite index that already has the 0004 columns and migration rows.
+    db = tmp_path / "existing" / ".aelios-lite" / "index.db"
+    db.parent.mkdir(parents=True)
+    (tmp_path / "existing" / "entries").mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.executescript(memory._SCHEMA_0001)
+    conn.execute("ALTER TABLE entries ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'")
+    conn.execute("ALTER TABLE entries ADD COLUMN refs TEXT NOT NULL DEFAULT '[]'")
+    conn.execute("CREATE TABLE schema_migrations (filename TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+    for name in memory.MIGRATIONS:
+        conn.execute("INSERT INTO schema_migrations VALUES (?, '2026-01-01')", (name,))
+    conn.commit()
+    conn.close()
+    reopened = memory.MemoryStore(tmp_path / "existing")
+    assert [row[1] for row in reopened.conn.execute("PRAGMA table_info(entries)")].count("scope") == 1
+    assert reopened.get_core()["content"] == "" and (tmp_path / "existing" / "core.md").exists()
+    reopened.close()
+    store.close()
+
+
+def test_markdown_round_trip_collisions_rename_and_filename_limit(tmp_path):
+    store = make_store(tmp_path)
+    first = store.create_entry({"name": "星港", "content": "\n# 正文\n\n靠窗的位置。\n",
+                                "keywords": ["星港", '地点: "窗口"'], "scope": "project:a",
+                                "refs": ["file:src/app.ts:42"]}, actor="user")
+    first_path = tmp_path / "vault" / "entries" / "星港.md"
+    raw = first_path.read_text(encoding="utf-8")
+    parsed = memory.parse_entry_markdown(raw, "星港")
+    assert parsed["content"] == first["content"]
+    assert parsed["keywords"] == first["keywords"]
+    assert parsed["scope"] == "project:a" and parsed["refs"] == ["file:src/app.ts:42"]
+    assert 'name: "星港"' in raw and '  - "地点: \\"窗口\\""' in raw
+
+    second = store.create_entry({"name": "星港", "content": "另一条", "scope": "project:a"}, actor="ai")
+    assert (tmp_path / "vault" / "entries" / f"星港-{second['id'][:6]}.md").exists()
+    assert first_path.read_text(encoding="utf-8") == raw
+
+    renamed = store.update_entry(first["id"], {"name": "新星港"}, actor="ai")
+    assert renamed["name"] == "新星港"
+    assert (tmp_path / "vault" / "entries" / "新星港.md").exists()
+    assert not first_path.exists()
+    history = store.entry_history(first["id"])
+    assert [item["action"] for item in history] == ["edit", "create"]
+    assert history[0]["actor"] == "ai" and history[1]["actor"] == "user"
+    assert len(memory.sanitize_entry_filename("星" * 500).encode("utf-8")) <= 180
+    store.close()
+
+
+def test_filevault_disk_wins_sync_import_export_and_rebuild(tmp_path):
+    vault = memory.FileVault(tmp_path / "vault")
+    store = memory.MemoryStore(tmp_path / "store")
+    (tmp_path / "vault" / "core.md").write_text("手改核心\n", encoding="utf-8")
+    (tmp_path / "vault" / "entries" / "直接记下.md").write_text("# 原文\n\n今天在星港。\n", encoding="utf-8")
+    (tmp_path / "vault" / "entries" / "带头信息.md").write_text(
+        "---\nname: '带头信息'\nkeys: [地点, '一家, 店', \"咖啡店\"]\nscan_depth: 8\n"
+        "scope: project:coffee\nrefs:\n  - 'file:docs/shop,coffee.md:7'\n  - 'chat:msg_local'\n---\n\n店在东边。\n",
+        encoding="utf-8")
+    report = vault.syncToStorage(store)
+    assert report == {"coreSynced": "disk", "imported": 2, "updatedFromDisk": 0, "exportedToDisk": 0}
+    assert store.get_core()["content"] == "手改核心\n"
+    found = store.search_entries("咖啡店", scope="project:coffee")[0]["entry"]
+    assert found["keywords"] == ["地点", "一家, 店", "咖啡店"]
+    assert found["scanDepth"] == 8 and found["scope"] == "project:coffee"
+    assert found["refs"] == ["file:docs/shop,coffee.md:7", "chat:msg_local"]
+    assert vault.entry_file_path(found) == "entries/带头信息.md"
+
+    path = tmp_path / "vault" / vault.entry_file_path(found)
+    path.write_text(path.read_text(encoding="utf-8").replace("店在东边。", "店在西边。"), encoding="utf-8")
+    assert vault.syncToStorage(store)["updatedFromDisk"] == 1
+    assert store.get_entry(found["id"])["content"] == "店在西边。\n"
+    assert store.entry_history(found["id"])[0]["action"] == "disk-sync"
+    assert vault.syncToStorage(store)["updatedFromDisk"] == 0
+
+    copied_root = tmp_path / "copied"
+    (copied_root / "entries").mkdir(parents=True)
+    (copied_root / "core.md").write_text("手改核心\n", encoding="utf-8")
+    for source in (tmp_path / "vault" / "entries").glob("*.md"):
+        (copied_root / "entries" / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    rebuilt = memory.MemoryStore(copied_root)
+    rebuilt_entry = rebuilt.get_entry(found["id"])
+    assert rebuilt_entry["keywords"] == found["keywords"] and rebuilt_entry["refs"] == found["refs"]
+    # DB rows that have no Markdown are exported, not discarded.
+    exported = rebuilt.create_entry({"name": "DB only", "content": "export me"})
+    exported_path = copied_root / rebuilt.entry_file_path(exported)
+    exported_path.unlink()
+    assert rebuilt.sync()["exportedToDisk"] == 1
+    assert exported_path.exists()
+    store.close()
+    rebuilt.close()
+
+
+def test_scope_context_keywords_regex_case_scan_depth_budget_and_hit_freshness(tmp_path):
+    store = make_store(tmp_path)
+    store.edit_core(content="CORE", actor="user")
+    constant = store.create_entry({"name": "常驻", "content": "1234567890", "constantActive": True,
+                                   "priority": 1, "scope": "global"}, actor="user")
+    assert constant["name"] == "常驻"
+    popular = store.create_entry({"name": "热门", "content": "1234567890", "keywords": ["Starlight"],
+                                  "priority": 10, "scope": "project:a"}, actor="user")
+    stale = store.create_entry({"name": "冷门", "content": "1234567890", "keywords": ["Starlight"],
+                                "priority": 20, "scope": "project:a"}, actor="user")
+    store.create_entry({"name": "其他项目", "content": "不应出现", "constantActive": True,
+                        "scope": "project:b"}, actor="user")
+    store.create_entry({"name": "旧窗口", "content": "不应出现", "keywords": ["旧词"],
+                        "scanDepth": 2, "priority": 5}, actor="user")
+    store.create_entry({"name": "正则", "content": "正则命中", "keywords": ["^暗号[0-9]+$"],
+                        "useRegex": True, "priority": 30}, actor="user")
+    store.create_entry({"name": "大小写", "content": "大小写敏感", "keywords": ["Case"],
+                        "caseSensitive": True, "priority": 40}, actor="user")
+    recent = [
+        {"role": "user", "content": "旧词在这里"},
+        {"role": "user", "content": "现在聊 Moonlight"},
+        {"role": "user", "content": "Starlight 与 暗号42"},
+        {"role": "user", "content": "暗号42"},
+        {"role": "user", "content": "case 不应命中"},
+    ]
+    result = store.assemble_context(recent_text=recent, budget=6000, scope="project:a")
+    names = [item["entry"]["name"] for item in result["entries"]]
+    assert names == ["常驻", "热门", "冷门", "正则"]
+    assert result["core"] == "CORE" and result["dropped"] == []
+    by_name = {item["entry"]["name"]: item for item in result["entries"]}
+    assert by_name["热门"]["matchedKeywords"] == ["Starlight"]
+    assert by_name["热门"]["entry"]["hitCount"] == 1 and by_name["热门"]["entry"]["lastHitAt"]
+    assert all(item["entry"]["scope"] != "project:b" for item in result["entries"])
+    global_only = store.assemble_context("触发", scope="global")
+    assert [item["entry"]["name"] for item in global_only["entries"]] == ["常驻"]
+    all_scopes = store.assemble_context("Starlight", scope="*")
+    assert {item["entry"]["name"] for item in all_scopes["entries"]} >= {"常驻", "热门", "其他项目"}
+
+    # Budget: keywords are dropped before constants, least-hit and least-fresh first.
+    store.conn.execute("UPDATE entries SET hit_count = 20, last_hit_at = ? WHERE id = ?",
+                       ("2026-01-01T00:00:00.000Z", popular["id"]))
+    store.conn.execute("UPDATE entries SET hit_count = 1, last_hit_at = ? WHERE id = ?",
+                       ("2020-01-01T00:00:00.000Z", stale["id"]))
+    store.conn.commit()
+    budgeted = store.assemble_context("Starlight", budget=25, scope="project:a")
+    assert [item["entry"]["name"] for item in budgeted["entries"]] == ["常驻", "热门"]
+    assert budgeted["dropped"] == [stale["id"]] and budgeted["used"] == 24
+    assert not budgeted["overBudget"]
+    note = memory.format_context(budgeted)
+    assert "hitCount" not in note and note.startswith("<aelios-memory>") and note.endswith("</aelios-memory>")
+    store.close()
+
+
+def test_trigram_bm25_keyword_weight_and_short_literal_search(tmp_path):
+    store = make_store(tmp_path)
+    named = store.create_entry({"name": "青铜钥匙", "content": "只出现在名字里"}, actor="ai")
+    keyed = store.create_entry({"name": "另一条目", "content": "只作为关键词出现",
+                                "keywords": ["青铜钥匙"]}, actor="ai")
+    content = store.create_entry({"name": "第三条", "content": "青铜钥匙在正文里"}, actor="ai")
+    weighted = store.conn.execute(
+        "SELECT entries.name, bm25(entries_fts, 1.0, 1.0, 8.0) AS score, "
+        "bm25(entries_fts, 1.0, 1.0, 1.0) AS plain FROM entries_fts JOIN entries "
+        "ON entries.rowid = entries_fts.rowid WHERE entries_fts MATCH ?",
+        ('"青铜钥匙"',)).fetchall()
+    scores = {row["name"]: row["score"] for row in weighted}
+    assert scores["另一条目"] < scores["青铜钥匙"] and scores["另一条目"] < scores["第三条"]
+    keyed_row = next(row for row in weighted if row["name"] == "另一条目")
+    assert abs(keyed_row["score"]) > abs(keyed_row["plain"]) * 1.8
+
+    hits = store.search_entries("青铜钥匙")
+    assert hits[0]["entry"]["id"] == keyed["id"] and hits[0]["matchedBy"] == "bm25"
+    assert hits[0]["matchedKeywords"] == ["青铜钥匙"]
+    assert {hit["entry"]["id"] for hit in store.search_entries("青铜")} >= {named["id"], keyed["id"]}
+    assert store.search_entries("钥匙")
+    store.update_entry(content["id"], {"enabled": False}, actor="user")
+    assert content["id"] not in {hit["entry"]["id"] for hit in store.search_entries("青铜钥匙")}
+    store.close()
+
+
+def test_chat_archive_dehydrates_dedupes_and_searches_with_context(tmp_path):
+    store = make_store(tmp_path)
+    messages = [
+        {"role": "user", "speaker": "咲咲", "timestamp": "2026-01-01T10:00:00Z",
+         "content": [{"type": "thinking", "thinking": "secret", "signature": "sig"},
+                     {"type": "text", "text": "今天聊中文检索和世界书"}]},
+        {"role": "assistant", "speaker": "小满", "timestamp": "2026-01-02T10:00:00Z",
+         "content": [{"type": "redacted_thinking", "data": "opaque"},
+                     {"type": "output_text", "text": "我记住了中文检索", "thoughtSignature": "signed"}]},
+        {"role": "user", "speaker": "咲咲", "timestamp": "2026-01-03T10:00:00Z", "content": "后面再聊别的"},
+        {"role": "tool", "content": "tool output"}, {"role": "function", "content": "function output"},
+        {"role": "assistant", "content": [{"type": "tool_use", "input": {"secret": 1}}]},
+        {"role": "user", "content": "<pic-summary n=\"1\">hidden picture</pic-summary>可见文字"},
+    ]
+    first = store.log_conversation(messages, conversation_id="local-archive")
+    assert first["saved"] == 4 and first["skipped"] == 3
+    again = store.log_conversation(messages, conversation_id="local-archive")
+    assert again["saved"] == 0 and again["messageIds"] == first["messageIds"]
+    rows = store.conn.execute("SELECT * FROM chat_messages").fetchall()
+    assert all(row["client_id"] is None and row["source"] == "archive" for row in rows)
+    assert all(not row["id"].startswith("chatcmpl") for row in rows)
+    serialized = json.dumps([dict(row) for row in rows])
+    for forbidden in ("secret", "signature", "encrypted_content", "thoughtSignature", "tool_use",
+                      "pic-summary", "tool output", "function output"):
+        assert forbidden not in serialized
+    long = store.search_chat("中文检索", context_size=1)
+    assert long["hits"][0]["matchedBy"] == "bm25"
+    assert [m["content"] for m in long["hits"][0]["context"]] == [
+        "今天聊中文检索和世界书", "我记住了中文检索", "后面再聊别的"]
+    assert long["hits"][0]["context"][1]["hit"] is True
+    short = store.search_chat("中文", context_size=0)
+    assert short["hits"] and short["hits"][0]["matchedBy"] == "substring"
+    ranged = store.search_chat("中文检索", start_time="2026-01-02T00:00:00Z",
+                               end_time="2026-01-02T23:59:59Z")
+    assert len(ranged["hits"]) == 1 and ranged["hits"][0]["message"]["speaker"] == "小满"
+    with pytest.raises(ValueError, match="Invalid startTime"):
+        store.search_chat("中文", start_time="bad")
+    store.close()
+
+
+def test_dehydrate_exact_forbidden_fields_and_core_diff_history(tmp_path):
+    visible = "# 今天的事\n\n我们去了星港。 Hello 👩‍👧"
+    hidden = [
+        {"type": "thinking", "thinking": "private thought", "signature": "signed-anthropic"},
+        {"type": "redacted_thinking", "data": "opaque-anthropic"},
+        {"type": "reasoning", "encrypted_content": "encrypted-openai", "text": "private reasoning"},
+        {"thought": True, "text": "private Gemini thought", "thoughtSignature": "signed-gemini"},
+        {"type": "tool_use", "input": {"data": "tool input"}},
+        {"type": "tool_result", "content": "tool output"},
+        {"type": "function_call", "arguments": "function input"},
+        {"type": "image", "source": {"data": "base64-image"}},
+    ]
+    assert memory.dehydrate_message_content({"parts": [
+        *hidden, {"type": "output_text", "text": visible, "signature": "signed-text"},
+        {"text": "还有一句。", "thoughtSignature": "signed-part"}, {"type": "input_text", "text": "Okay."},
+    ]}) == f"{visible}\n\n还有一句。\n\nOkay."
+    assert memory.dehydrate_message_content(hidden) == ""
+    raw = ("\ufeff# 标题\r\n\r\n\r\n<antml:thinking>secret</antml:thinking>"
+           "<thinking redacted='true'>one\ntwo</thinking><signature>opaque</signature>"
+           "<system-reminder>hidden</system-reminder>"
+           "<context_metadata>metadata</context_metadata>"
+           "中文\U000e0061\U000e007f\u200b\u200c\u2060\u2062\u00ad 👩‍👧\n<thought_signature>unclosed marker")
+    assert memory.dehydrate_message_content(raw) == "# 标题\n\n中文 👩‍👧"
+    items = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<context>\nsecret\n</context>\n\nHi"}]},
+        {"type": "message", "role": "developer",
+         "content": [{"type": "input_text", "text": "<aelios-memory>\nsecret\n</aelios-memory>"}]},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "answer<pic-summary n=\"1\">hidden</pic-summary>"}]},
+        {"type": "function_call_output", "output": "tool"},
+    ]
+    assert memory.dehydrate_items(items) == [
+        {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "answer"}]
+
+    store = make_store(tmp_path)
+    assert store.edit_core(content="# 人设\n旧版本\n", actor="user", reason="initial")["changed"]
+    result = store.edit_core(diff="@@ -1,2 +1,2 @@\n # 人设\n-旧版本\n+新版本\n", actor="ai",
+                             reason="AI maintenance")
+    assert result["core"]["content"] == "# 人设\n新版本\n"
+    history = store.core_history()
+    assert history[0]["actor"] == "ai" and history[0]["oldJson"] == {"content": "# 人设\n旧版本\n"}
+    assert history[0]["newJson"] == {"content": "# 人设\n新版本\n"}
+    assert (tmp_path / "vault" / "core.md").read_text(encoding="utf-8") == "# 人设\n新版本\n"
+    store.close()

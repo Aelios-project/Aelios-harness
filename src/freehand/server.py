@@ -1074,6 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
                                          images[:IMAGES_MAX], mode=mode)}
             if action == "handoff":
                 return c.handoff()
+            if action == "remember":
+                return c.remember()
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

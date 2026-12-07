@@ -301,6 +301,7 @@ class Controller:
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "compaction": cfg.get("compaction"), "handoff": cfg.get("handoff"),
+                "memory": cfg.get("memory"),
                 "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses",
@@ -541,6 +542,37 @@ class Controller:
             self.invalidate_suggestion()
             self.emit({"type": "idle", "state": self.state()})
         return {"result": ok, "cancelled": cancelled, "state": self.state(), "history": history(self.dir)}
+
+    def remember(self) -> dict[str, Any]:
+        """Run /remember with the same busy/cross-process discipline as a turn."""
+        with self.lock:
+            if self.busy:
+                raise ControlError("Wait for the current turn to finish before remembering.")
+            if self.locked_elsewhere():
+                raise ControlError("The model is working on this session in another Freehand window or terminal.")
+            self.busy = True
+            self.stopping = False
+        result = None
+        cancelled = False
+        try:
+            self.agent.reset_cancel()
+            result = self.agent.remember(manual=True)
+        except Cancelled:
+            cancelled = True
+        except SessionBusy as exc:
+            raise ControlError(str(exc)) from None
+        finally:
+            with self.lock:
+                self.busy = False
+                self.stopping = False
+                self.mine()
+            self.invalidate_suggestion()
+            self.emit({"type": "idle", "state": self.state()})
+        return {"result": bool(result and result.ok), "cancelled": cancelled,
+                "status": result.status if result else "cancelled",
+                "text": result.text if result else "",
+                "writes": self.agent._memory_last_writes,
+                "state": self.state()}
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
@@ -1101,10 +1133,10 @@ class Controller:
                 value = validate(value)
             except ValueError as exc:
                 raise ControlError(str(exc)) from None
-        elif key == "handoff":
-            from freehand.runtime.handoff import validate
+        elif key == "memory":
+            from freehand.runtime import memory
             try:
-                value = validate(value)
+                value = memory.validate(value)
             except ValueError as exc:
                 raise ControlError(str(exc)) from None
         elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:

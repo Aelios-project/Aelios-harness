@@ -1,0 +1,261 @@
+"""/remember and automatic memory use the isolated same-model sidechain."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from fakes import FakeResponses, say
+from freehand import session
+from freehand.runtime import memory
+from freehand.runtime.agent import Agent
+
+
+def memory_overrides(tmp_path: Path, **memory_values):
+    values = {"vault": str(tmp_path / "vault"), "auto_archive": False,
+              "auto_remember": False, "remember_idle_s": 0}
+    values.update(memory_values)
+    return {"api_key_env": None, "project_scope": "project:demo", "memory": values}
+
+
+def make_agent(tmp_path: Path, server: FakeResponses, **overrides) -> Agent:
+    opts = memory_overrides(tmp_path)
+    opts.update(overrides)
+    d = session.create(tmp_path / "work", interactive=True, overrides={"api_base": server.url, **opts})
+    agent = Agent(d)
+    agent.log_to_stderr = False
+    agent.start()
+    agent.credentials = lambda force_refresh=False: (None, "none")
+    return agent
+
+
+def write_call(name="架构决定", content="使用 AGPL", scope="project:demo", refs=None, call_id="memory-1"):
+    return {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": "write_entry",
+            "arguments": json.dumps({"name": name, "content": content, "scope": scope,
+                                     "refs": refs or ["file:pyproject.toml:1"]})}
+
+
+def edit_core_call(call_id="memory-core"):
+    return {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": "edit_core",
+            "arguments": json.dumps({"content": "# Core\n\n长期偏好。\n", "reason": "remember"})}
+
+
+def test_manual_remember_uses_same_prefix_memory_only_tools_and_leaves_transcript(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    store = memory.MemoryStore(tmp_path / "vault")
+    store.create_entry({"name": "已有条目", "content": "旧内容", "scope": "project:demo", "keywords": ["架构"]},
+                       actor="user")
+    store.close()
+    server = FakeResponses([[write_call(), edit_core_call()], [say("记下了")]])
+    try:
+        agent = make_agent(tmp_path, server)
+        agent.items = [
+            agent.provider.user([{"type": "input_text", "text": "我们决定使用 AGPL"}]),
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "我会记住。"}]},
+        ]
+        agent.save_transcript()
+        before = copy.deepcopy(agent.items)
+        result = agent.remember(manual=True)
+        assert result.ok and result.text == "记下了"
+        assert agent.items == before
+        assert agent._memory_last_writes == 2
+        request = server.requests[0]
+        assert request["input"][:-1] == before
+        assert "Lightweight world-book directory" in request["input"][-1]["content"][0]["text"]
+        assert "SKIP" in request["input"][-1]["content"][0]["text"]
+        assert [tool["name"] for tool in request["tools"]] == [
+            "list_entries", "get_entry", "write_entry", "edit_entry", "edit_core"]
+        assert "bash" not in json.dumps(request["tools"]) and "read_image" not in json.dumps(request["tools"])
+        entries = agent.memory_store().list_entries(scope="*", include_disabled=True)["entries"]
+        made = next(entry for entry in entries if entry["name"] == "架构决定")
+        assert made["scope"] == "project:demo" and made["refs"] == ["file:pyproject.toml:1"]
+        assert (tmp_path / "vault" / "entries" / "架构决定.md").exists()
+        history = agent.memory_store().entry_history(made["id"])
+        assert history[0]["actor"] == "ai" and history[0]["action"] == "create"
+        assert (tmp_path / "vault" / "core.md").read_text(encoding="utf-8") == "# Core\n\n长期偏好。\n"
+        assert agent.memory_store().core_history()[0]["actor"] == "ai"
+        # The sidechain used the same model and left no auxiliary prompt/reply in the transcript.
+        assert "Lightweight world-book directory" not in json.dumps(agent.items)
+        assert "记下了" not in json.dumps(agent.items)
+    finally:
+        server.close()
+
+
+def test_failed_sidechain_rolls_back_memory_writes_and_auxiliary_turns(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    try:
+        agent = make_agent(tmp_path, server)
+        agent.items = [agent.provider.user([{"type": "input_text", "text": "remember this"}])]
+        agent.save_transcript()
+        before = copy.deepcopy(agent.items)
+        replies = [
+            {"status": "completed", "output": [write_call()],
+             "usage": {"input_tokens": 1, "output_tokens": 1}},
+            {"status": "incomplete", "output": [say("cut off")],
+             "usage": {"input_tokens": 1, "output_tokens": 1}},
+        ]
+        agent.call_model = lambda: replies.pop(0)
+        result = agent.remember(manual=True)
+        assert not result.ok and result.status == "incomplete"
+        assert agent.items == before
+        store = agent.memory_store()
+        assert store.list_entries(scope="*", include_disabled=True)["total"] == 0
+        assert not list((tmp_path / "vault" / "entries").glob("*.md"))
+        assert store.entry_history  # API remains available after rollback
+        journal = (agent.log_dir / "journal.jsonl").read_text(encoding="utf-8")
+        assert "memory_remember_failed" in journal and "rolled_back" in journal
+        assert "remember this" in json.dumps(before)
+    finally:
+        server.close()
+
+
+def test_sidechain_failure_and_concurrency_leave_main_transcript_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([])
+    try:
+        agent = make_agent(tmp_path, server)
+        agent.items = [agent.provider.user([{"type": "input_text", "text": "original"}])]
+        before = copy.deepcopy(agent.items)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("sidechain broke")
+
+        from freehand.runtime import sidechain
+        sidechain_run = sidechain.run
+        monkeypatch.setattr(sidechain, "run", boom)
+        result = agent.remember(manual=True)
+        assert result.status == "error" and "sidechain broke" in result.error
+        assert agent.items == before and not agent._sidechain_active
+        monkeypatch.setattr(sidechain, "run", sidechain_run)
+        agent._memory_turn_active = True
+        assert agent.remember(manual=False).status == "busy"
+        with pytest.raises(RuntimeError, match="wait for the current turn"):
+            agent.remember(manual=True)
+        assert agent.items == before
+    finally:
+        server.close()
+
+
+def test_automatic_every_n_completed_turns_uses_the_same_sidechain(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([
+        [say("one")],
+        [say("two")],
+        [write_call(name="每两轮", content="自动记下")],
+        [say("SKIP")],
+        [say("three")],
+    ])
+    try:
+        agent = make_agent(tmp_path, server, memory={"auto_remember": True, "remember_every": 2,
+                                                     "remember_idle_s": 0, "auto_archive": True})
+        assert agent.submit("first")[0] == "replied"
+        assert len(server.requests) == 1
+        assert agent.submit("second")[0] == "replied"
+        assert len(server.requests) == 4
+        entries = agent.memory_store().list_entries(scope="*")["entries"]
+        assert [entry["name"] for entry in entries] == ["每两轮"]
+        assert "Lightweight world-book directory" in json.dumps(server.requests[2]["input"][-1])
+        assert agent.submit("third")[0] == "replied"
+        assert len(server.requests) == 5  # the next turn does not trigger another remember
+    finally:
+        server.close()
+
+
+class FakeTimer:
+    def __init__(self, delay, callback):
+        self.delay, self.callback = delay, callback
+        self.cancelled = False
+        self.started = False
+        self.daemon = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def test_idle_timer_reschedules_around_turns_and_never_runs_during_active_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    server = FakeResponses([[say("one")], [say("two")]])
+    try:
+        agent = make_agent(tmp_path, server, memory={"auto_remember": True, "remember_every": 0,
+                                                     "remember_idle_s": 180, "auto_archive": False})
+        timers = []
+
+        def factory(delay, callback):
+            timer = FakeTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        agent.memory_timer_factory = factory
+        agent.submit("first")
+        assert len(timers) == 1 and timers[0].delay == 180 and timers[0].started
+        agent.submit("second")
+        assert timers[0].cancelled and len(timers) == 2
+        calls = []
+        agent.remember = lambda manual=True, reason="manual": calls.append(reason)
+        agent._memory_turn_active = True
+        agent._idle_remember()
+        assert calls == []
+        agent._memory_turn_active = False
+        agent._idle_remember()
+        assert calls == ["idle"]
+        agent.schedule_auto_remember()
+        agent.cancel_idle_remember()
+        assert timers[-1].cancelled
+    finally:
+        server.close()
+
+
+def test_manual_tui_and_web_remember_commands_do_not_submit_a_message(tmp_path, monkeypatch):
+    from freehand import server, ui
+    from test_server import Client
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    assert "/remember" in ui.COMMANDS
+    app = object.__new__(ui.Interactive)
+    app.agent = type("A", (), {"remember": lambda self, manual=True: type("R", (), {
+        "ok": True, "text": "SKIP", "error": ""})(), "_memory_last_writes": 0,
+        "reset_cancel": lambda self: None})()
+    app.wait = lambda label, work: (True, work())
+    app.say = lambda *args, **kwargs: None
+    app.refresh = lambda: None
+    app.command("/remember")
+
+    write = write_call(name="Web 记忆", content="来自 web")
+    server_fake = FakeResponses([[write], [say("SKIP")]])
+    client = Client(tmp_path)
+    try:
+        session.save_setting("api_base", server_fake.url)
+        session.set_trust(tmp_path, True)
+        status, made = client.request("/api/sessions", {})
+        assert status == 200
+        ctrl = client.hub.controller(made["id"])
+        ctrl.agent.cfg["memory"]["vault"] = str(tmp_path / "web-vault")
+        ctrl.agent.cfg["memory"]["auto_remember"] = False
+        ctrl.agent.cfg["project_scope"] = "project:demo"
+        ctrl.agent._memory_store_instance = None
+        before = copy.deepcopy(ctrl.agent.items)
+        status, data = client.request(f"/api/sessions/{made['id']}/remember", {})
+        assert status == 200 and data["result"] is True and data["writes"] == 1
+        assert ctrl.agent.items == before
+        assert (tmp_path / "web-vault" / "entries" / "Web 记忆.md").exists()
+        source = (Path(server.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        assert '["/remember"' in source
+    finally:
+        client.close()
+        server_fake.close()
+
+
+def test_runtime_memory_modules_parse_as_python39():
+    import ast
+    runtime = Path(__file__).parents[1] / "src" / "freehand" / "runtime"
+    for name in ("memory.py", "sidechain.py", "agent.py"):
+        ast.parse((runtime / name).read_text(encoding="utf-8"), feature_version=(3, 9))
+    source = (runtime / "memory.py").read_text(encoding="utf-8")
+    assert "import mcp" not in source and "subprocess" not in source and "openai" not in source

@@ -299,6 +299,39 @@ refused, tool-calling, incomplete, failed, or cancelled generation leaves the tr
 visible handoff event. When `handoff.enabled` is `false`, automatic legacy compaction remains available as described
 above.
 
+### White-box memory
+
+New CLI, TUI and web sessions use an Aelios Lite compatible vault at `$FREEHAND_HOME/memory` by default. Bare runtime
+and benchmark sessions keep memory disabled. `core.md` and `entries/<title>.md` are the portable source of truth;
+`.aelios-lite/index.db` holds the same schema, history, dehydrated chat archive and FTS5 trigram indexes as Lite.
+
+```json
+{
+  "memory": {
+    "enabled": true,
+    "vault": "~/.freehand/memory",
+    "context_budget": 6000,
+    "auto_archive": true,
+    "auto_remember": true,
+    "remember_every": 6,
+    "remember_idle_s": 180
+  },
+  "project_scope": "project:my-repo"
+}
+```
+
+Before each interactive model call, Aelios Harness injects one stable `<aelios-memory>` note containing `core.md` and
+the scope-matched constant or keyword entries that fit the character budget. `global` entries are visible everywhere;
+`project:<slug>` entries join them only when `project_scope` matches. The note never enters the visible chat archive.
+After successful turns, only visible user and assistant text is archived. Thinking, signatures, encrypted content,
+tool calls, tool results, images, provider IDs, memory notes and picture summaries are removed.
+
+The model can call `list_entries`, `recall`, `get_entry`, `search_chat`, `write_entry`, `edit_entry`, and `edit_core`.
+Writes are immediate, keep actor `ai` history, and update the Markdown vault. `/remember` asks the same model to save
+only durable decisions, preferences or pitfalls through an isolated sidechain. The same sidechain runs every six
+completed turns and after 180 idle seconds by default. A `SKIP` answer or a failed sidechain leaves the main transcript
+unchanged.
+
 ### Credentials
 
 A key is looked up by the name in `api_key_env`: first in the environment, then among the keys saved with

@@ -111,7 +111,7 @@ def threshold(cfg: dict[str, Any], resolved: dict[str, Any]) -> int | None:
 def _user_start(item: dict[str, Any]) -> bool:
     text = compaction.text(item.get("content"))
     return (compaction.user_start(item) and not text.startswith(PREFIX)
-            and not text.startswith("[handoff-letter]"))
+            and not text.startswith("[handoff-letter]") and not text.startswith("<aelios-memory>"))
 
 
 def _answered(segment: list[dict[str, Any]]) -> bool:

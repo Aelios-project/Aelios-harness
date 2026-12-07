@@ -94,6 +94,7 @@ sharing.
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/handoff` (or `/compact`) | write a same-model handoff letter and keep recent complete turns |
+| `/remember` | ask the same model to save durable decisions, preferences and pitfalls to white-box memory |
 | `/skills` | the skills this folder's sessions are told about |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
@@ -369,6 +370,16 @@ New CLI, TUI and web sessions use same-model handoff letters by default at 78% o
 `/compact` writes one immediately; recent complete turns stay verbatim, older turns are represented by the letter,
 and a plaintext copy is saved in the session's `handoffs/` directory. See
 [configuration](config.md#handoff-letters) for thresholds, per-model overrides and failure behavior.
+
+### White-box memory
+
+New sessions keep `core.md` and `entries/<title>.md` in `$FREEHAND_HOME/memory` (or the configured Lite vault),
+with a compatible SQLite index at `.aelios-lite/index.db`. Each turn injects the core and scope-matched constant or
+keyword entries, then archives only visible user and assistant text. `/remember` runs the same model on an isolated
+sidechain to save durable decisions, preferences or pitfalls; automatic checks run every six turns and after 180
+idle seconds by default. Set `memory.enabled` to `false` to turn this off for a session, or set `memory.vault` to
+an existing Lite vault. `memory.context_budget`, `auto_archive`, `auto_remember`, `remember_every`, and
+`remember_idle_s` are configurable. See [configuration](config.md#white-box-memory).
 
 ### Legacy rolling summaries
 

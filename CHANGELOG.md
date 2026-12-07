@@ -17,10 +17,12 @@ All notable changes to Freehand are recorded here. The format follows
 - Harness sessions can open local images or stored media keys with `read_image`. Images are sniffed by magic bytes,
   resized before sending when needed, summarized by the model in hidden `<pic-summary>` blocks, and folded to stable
   text placeholders after the turn so later requests do not carry base64 payloads.
-- New interactive sessions use same-model handoff letters by default. At 78% of the model context window, or on
-  `/handoff` (`/compact`), the model writes a five-section letter to its next self on the same cached prompt prefix.
-  Recent complete turns stay native, older turns are archived, and plaintext letters are saved under the session's
-  `handoffs/` directory.
+- New interactive sessions also maintain an Aelios Lite compatible white-box memory vault under
+  `$FREEHAND_HOME/memory`. Core and entries stay as readable Markdown with a SQLite FTS5 trigram index, project-scoped
+  constant/keyword context is injected automatically, and visible chat is archived without provider fingerprints.
+  Native `list_entries`, `recall`, `get_entry`, `search_chat`, `write_entry`, `edit_entry`, and `edit_core` tools are
+  available to the model. `/remember`, a six-turn automatic check, and an idle check ask the same model to write
+  durable decisions through an isolated sidechain.
 
 ### Fixed
 - Web settings now apply notification preference updates as soon as saving completes, even if Settings is closed before

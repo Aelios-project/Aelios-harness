@@ -3949,6 +3949,7 @@ const COMMANDS = [
   ["/context", "look inside the model's context", () => showContext()],
   ["/handoff", "write a handoff letter and keep recent complete turns", () => handoff()],
   ["/compact", "alias for /handoff", () => handoff()],
+  ["/remember", "ask the same model to save durable decisions, preferences and pitfalls", () => remember()],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
@@ -3974,6 +3975,22 @@ async function handoff() {
     if (done.state) setState(done.state);
     if (done.history) drawHistory(done.history, atWork(done.state));
     if (!done.result && !done.cancelled) notice("Handoff did not change the conversation.");
+  } catch (err) {
+    notice(err.message);
+  }
+}
+
+async function remember() {
+  if (!view.session) { toast("there is no session yet"); return; }
+  if (atWork(view.state)) { toast("wait for the current turn to finish"); return; }
+  try {
+    const done = await api(at("remember"), {});
+    if (done.state) setState(done.state);
+    if (done.cancelled) notice("Memory check cancelled; the conversation is unchanged.");
+    else if (!done.result) notice("Memory check did not finish; the conversation is unchanged.");
+    else if (done.writes) notice(`Memory updated: ${done.writes} write${done.writes === 1 ? "" : "s"}.`);
+    else if (String(done.text || "").trim().toUpperCase() === "SKIP") notice("Nothing worth remembering this time.");
+    else notice("Memory checked; no changes were needed.");
   } catch (err) {
     notice(err.message);
   }

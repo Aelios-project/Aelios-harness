@@ -164,7 +164,7 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 def user_start(item: dict[str, Any]) -> bool:
     return (item.get("role") == "user" and not calls_and_results(item)[1]
-            and not text(item.get("content")).startswith(("[harness]", PREFIX)))
+            and not text(item.get("content")).startswith(("[harness]", PREFIX, "<aelios-memory>")))
 
 
 def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
