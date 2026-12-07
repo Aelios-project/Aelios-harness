@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, limits, projects, session, workbench_state
+from freehand import __version__, dashboard, limits, projects, session, workbench_state
 from freehand.runtime import auth
+from freehand.runtime.jobs import JobError
 from freehand.terminals import Terminal
 
 
@@ -511,6 +512,18 @@ class Workbench:
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
         if action == "memory":
             return self.memory_state(data)
+        if action == "overview":
+            return dashboard.overview(self.hub)
+        if action == "jobs":
+            only = data.get("session") if data.get("only") == "session" else None
+            return {"items": dashboard.jobs(str(only) if only else None)}
+        if action == "job-log":
+            try:
+                return dashboard.job_log(str(data.get("id") or ""))
+            except JobError as exc:
+                raise WorkbenchError(str(exc), 404) from None
+        if action == "pictures":
+            return dashboard.pictures()
         c, cwd = self.context(data)
         if action == "files":
             base = c.dir if data.get("root") == "session" else cwd
@@ -596,6 +609,11 @@ class Workbench:
             return limits.install(str(data.get("service") or ""))
         if action == "state":
             return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+        if action == "job-stop":                  # a person's click: the model stops its own jobs with its bash tool
+            try:
+                return {"job": dashboard.stop_job(str(data.get("id") or ""))}
+            except JobError as exc:
+                raise WorkbenchError(str(exc), 404) from None
         if action == "restore":
             name = data.get("id")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")

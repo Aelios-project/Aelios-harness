@@ -1507,6 +1507,26 @@ function show(ev) {
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
 }
 
+// A handoff as a rule across the conversation: when, and how much of the window it freed. The letter itself stays
+// between the model and its next self: neither its text nor where it is kept is shown here.
+function handoffRule(h) {
+  const box = el("div", h.ok ? "handoff-rule" : "handoff-rule failed"), what = el("span", "what");
+  const size = h.window || view.state?.context_window;
+  const part = (n) => !n ? "?" : size ? `${Math.round(n / size * 100)}%` : `${Math.round(n / 1000)}k`;
+  if (h.at) what.append(el("span", "n", new Date(h.at * 1000).toLocaleTimeString([], { hour: "2-digit",
+    minute: "2-digit" })));
+  if (h.ok) {
+    what.append(el("span", "", "Handed off"), el("span", "n", `${part(h.before)} → ${part(h.after)}`),
+      el("span", "", h.manual ? "by hand" : "automatically"));
+    what.title = `${(h.before || 0).toLocaleString()} → ~${(h.after || 0).toLocaleString()} tokens`;
+  } else {
+    what.append(el("span", "", "Handoff skipped"));
+    if (h.error) what.title = h.error;
+  }
+  box.append(what);
+  return box;
+}
+
 function showEvent(ev) {
   if (view.editing && !["tool_output", "tool_end", "context_edit"].includes(ev.type)) {
     view.editing.remove();                            // the command did not edit the context after all
@@ -1706,8 +1726,12 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       if (ev.history) drawHistory(ev.history, atWork(ev.state));
+      else if (ev.handoff) add(handoffRule(ev.handoff));
       else if (ev.note) add(el("div", "note", ev.note));
       if (ev.state) setState(ev.state);
+      break;
+    case "memory_remember":                           // a /remember pass that wrote to the memory vault
+      add(el("div", "note remembered", `Saved ${ev.writes} to memory`));
       break;
     case "context_edit": {
       closeBlocks();
@@ -2510,7 +2534,7 @@ function drawTitle() {
   // the open session by its live state: its row is only as fresh as the last overview
   const busy = atWork(st) || rows.some((r) => r.busy && r.id !== view.session);
   const unseen = rows.some((r) => !r.busy && r.id in seen && r.updated > seen[r.id] + 1 && !looking(r.id));
-  document.title = (busy ? "● " : unseen ? "✓ " : "") + (st && st.title ? `${st.title} · Freehand` : "Freehand");
+  document.title = (busy ? "● " : unseen ? "✓ " : "") + (st && st.title ? `${st.title} · Aelios` : "Aelios");
 }
 
 // The model and the effort of this session. Before there is one: those a session started here would get, or those

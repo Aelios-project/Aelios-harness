@@ -146,7 +146,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
         elif kind in ("handoff", "handoff_failed"):
             yield {"kind": kind, **{k: ev.get(k) for k in
-                                    ("tokens_before", "estimated_tokens_after", "error", "archive", "letter", "reason")}}
+                                    ("tokens_before", "estimated_tokens_after", "error", "archive", "letter", "reason",
+                                     "ts")}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":

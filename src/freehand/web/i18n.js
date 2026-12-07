@@ -514,6 +514,18 @@
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
+  // Aelios: the overview, the Workbench in the sidebar, handoffs and memory passes in the conversation
+  Object.assign(zh, {
+    "Overview": "总览", "Background jobs": "后台任务", "Memory": "记忆库", "Pictures": "图片",
+    "Today: sessions, background jobs, handoffs, memory": "今天：会话、后台任务、交接、记忆",
+    "Commands running in the background": "在后台运行的命令",
+    "The memory vault and the /remember passes": "记忆库与 /remember 记录",
+    "Pictures taken in, kept on this machine": "收到的图片，保存在本机",
+    "Handed off": "交接过一次", "by hand": "手动", "automatically": "自动",
+    "Handoff skipped": "交接未完成",
+  });
+  patterns.push([/^Saved (\d+) to memory$/, "存入记忆 $1 条"],
+    [/^Context (\d+)% · hands off at (\d+)%$/, "上下文 $1% · $2% 时交接"], [/^Context (\d+)% · (.+)$/, "上下文 $1% · $2"]);
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
@@ -522,7 +534,7 @@
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest,#log .handoff-rule,#log .note.remembered";
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {

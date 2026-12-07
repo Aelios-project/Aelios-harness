@@ -11,6 +11,8 @@
   } catch { /* storage refused: show it */ }
   // nobody wants to sit through it under automation or with reduced motion
   if (navigator.webdriver || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // the film writes Freehand's logo and lands it on the sidebar's, which the Aelios brand does not show
+  if (document.querySelector('meta[name="brand"]')?.content === "aelios") return;
 
   const root = document.documentElement;
   const overlay = document.createElement("div");
