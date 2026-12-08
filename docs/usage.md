@@ -127,6 +127,27 @@ The first message of a session carries the environment (cwd, OS, shell, date, gi
 (`CLAUDE.md` where a directory has no `AGENTS.md`), and one line per skill. The system prompt is
 [`src/freehand/prompt.md`](../src/freehand/prompt.md): seven lines.
 
+## Native edit and grep
+
+Coding sessions give the model two small native tools in addition to bash:
+
+- `edit` replaces one exact occurrence of `old_string` with `new_string` in a UTF-8 text file. The old text must
+  occur exactly once; otherwise the file is not changed. Line endings and permissions are preserved, the write is
+  atomic, and it waits for the turn's file snapshot so `/undo` and `/rewind` restore the previous content.
+- `grep` searches local files through `sift-light@1.1.2-2`, started as a stdio MCP server with
+  `npx -y --package sift-light@1.1.2-2 sift-light-mcp --stdio`. It uses ordinary exact search only: no vector,
+  concept, hybrid, semantic judge or media modes are enabled. New searches use strict scope, and a cursor continues
+  the previous result. The server is reused per working directory instead of restarting for every search.
+
+`grep` requires Node.js 22.19+ (`node` and `npx` on `PATH`). To remove the tool, set this in
+`~/.freehand/config.json` or a session's `config.json`:
+
+```json
+{"grep": {"enabled": false}}
+```
+
+`grep.package` and `grep.timeout_s` override the pinned package and the 120 second request timeout.
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` that opens with its name and description (the

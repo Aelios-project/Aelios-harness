@@ -257,7 +257,7 @@ def test_read_image_tool_path_and_key_are_visible_only_in_their_turn(tmp_path):
         mod = load_runtime(h)
         agent = mod.Agent(h)
         assert agent.run() == 0
-        assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "job", "read_image"]
+        assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "job", "read_image", "edit", "grep"]
         second = srv.requests[1]["input"]
         output = next(i for i in second if i.get("type") == "function_call_output")
         assert isinstance(output["output"], list)

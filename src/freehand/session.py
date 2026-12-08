@@ -47,7 +47,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
-                 "next_question", "memory",
+                 "next_question", "memory", "grep",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -595,6 +595,12 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["memory"] = {**memory_defaults, **saved_memory}
     if not config["memory"].get("vault"):
         config["memory"]["vault"] = memory_defaults["vault"]
+    saved_grep = config.get("grep")
+    if saved_grep is False:
+        saved_grep = {"enabled": False}
+    elif not isinstance(saved_grep, dict):
+        saved_grep = {}
+    config["grep"] = {**DEFAULT_CONFIG["grep"], **saved_grep}
     config["project_id"] = record["slug"] if record else (requested if isinstance(requested, str) else None)
     if record:
         config["project_scope"] = project_store.scope_for(record["slug"])
