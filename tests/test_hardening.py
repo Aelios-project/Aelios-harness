@@ -211,6 +211,37 @@ def test_session_lock_rejects_concurrent_writer(tmp_path):
                 pass
 
 
+def test_main_leaves_a_busy_session_untouched(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    (h / ".state").mkdir(exist_ok=True)
+    transcript_before = json.dumps({"items": [{"role": "user", "content": "keep me"}]})
+    meta_before = json.dumps({"turn": 4, "session_id": "keep-this"})
+    (h / "transcript.json").write_text(transcript_before)
+    (h / ".state" / "meta.json").write_text(meta_before)
+    agent = runtime.Agent(h)
+    agent.log_to_stderr = False
+    monkeypatch.setattr(runtime, "Agent", lambda: agent)
+    with agent._session_lock():
+        assert runtime.main() == 2
+    assert (h / "transcript.json").read_text() == transcript_before
+    assert (h / ".state" / "meta.json").read_text() == meta_before
+    assert not (h / ".state" / "last_error.txt").exists()
+
+
+def test_main_does_not_truncate_when_metadata_is_malformed(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    (h / ".state").mkdir(exist_ok=True)
+    transcript_before = json.dumps({"items": [{"role": "user", "content": "keep me"}]})
+    (h / "transcript.json").write_text(transcript_before)
+    (h / ".state" / "meta.json").write_text("{not json")
+    agent = runtime.Agent(h)
+    agent.log_to_stderr = False
+    monkeypatch.setattr(runtime, "Agent", lambda: agent)
+    assert runtime.main() == 1
+    assert (h / "transcript.json").read_text() == transcript_before
+    assert "JSONDecodeError" in (h / ".state" / "last_error.txt").read_text()
+
+
 def test_server_rejects_negative_and_non_numeric_content_length(tmp_path):
     httpd, hub = server.make_server(tmp_path, 0)
     port = httpd.server_address[1]

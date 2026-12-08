@@ -10,6 +10,8 @@ All notable changes to Freehand are recorded here. The format follows
 - A session on an Anthropic-compatible endpoint (DeepSeek and others) no longer fails with HTTP 400 on every
   request after the model runs several commands in one step. The results of parallel tool calls now go out in
   one message, and a session already stuck this way continues once you upgrade (#298).
+- A second Freehand process on a session another process is running leaves the session files untouched instead of
+  writing an empty transcript; a failed start no longer saves state it never loaded (#287).
 - Undo and rewind no longer overwrite changes you made after the agent's turn. They take back only the lines the
   agent changed and keep yours, also when you edited a file between two of the turns being rewound (#197). Where you
   changed the same lines, nothing is restored until you choose **Revert anyway**, and **Put them back** (the next
