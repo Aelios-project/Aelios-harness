@@ -18,6 +18,9 @@ All notable changes to Freehand are recorded here. The format follows
   `User-Agent` (#364): those requests, and the reasoning check of `freehand check`, now identify themselves as
   Freehand the way model requests already did. Before, the model list could fail with HTTP 403 (Cloudflare error
   1010) on an endpoint that chatted fine.
+- The desktop app quits when its window is closed after a notice card has been shown (#317). The hidden notice
+  window used to keep the app running with nothing on screen, so starting Freehand again did nothing until the
+  leftover process was ended by hand.
 - Math in the browser interface covers much more of what models write (#376). Short formulas such as `$f(x)$`,
   `$O(n)$`, `$-x$` and `$0$` are set as math; `|` and `\|` inside table math no longer split the cell or turn a
   norm into an absolute value; display math works inside list items, before punctuation and as a bare
