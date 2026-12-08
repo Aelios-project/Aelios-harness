@@ -302,6 +302,49 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     assert not old_trash.exists() and not orphan_trace.exists() and not rotated_log.exists() and not stale_snap.exists()
 
 
+def test_doctor_redacts_proxy_userinfo(tmp_path, isolated_home, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:password@proxy.example:8080")
+    monkeypatch.setenv("HTTP_PROXY", "user:password@plain-proxy.example:8080")
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.example:1080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+    assert "HTTP_PROXY=***@plain-proxy.example:8080" in out
+    assert "ALL_PROXY=socks5://proxy.example:1080" in out
+    assert "user:password" not in out
+
+
+@pytest.mark.parametrize("secret", ["pa#ss", "pa?ss", "pa/ss", "p@ss", "pa://ss"])
+def test_doctor_redacts_a_proxy_password_that_is_not_percent_encoded(secret, tmp_path, isolated_home, capsys,
+                                                                     monkeypatch):
+    # urllib takes everything up to the last "@" of the authority as user information, so these settings work
+    monkeypatch.chdir(tmp_path)
+    for name in ("HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://user:{secret}@proxy.example:8080")
+
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+    assert secret not in out and "user:" not in out
+
+
+def test_doctor_shows_a_malformed_proxy_instead_of_failing(tmp_path, isolated_home, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:password@[::1:8080")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,.corp.example")
+
+    assert cli.main(["doctor"]) in (0, 1)
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@[::1:8080" in out and "NO_PROXY=localhost,127.0.0.1,.corp.example" in out
+    assert "password" not in out
+
+
 @pytest.mark.parametrize("web", [False, True], ids=["cli", "web"])
 def test_gc_retention_starts_when_session_moves_to_trash(web, tmp_path, isolated_home):
     if web:

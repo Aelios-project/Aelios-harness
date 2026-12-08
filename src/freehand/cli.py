@@ -996,6 +996,17 @@ def _fmt_bytes(n: int) -> str:
     return f"{n} B"
 
 
+def _proxy_display(value: str) -> str:
+    """Remove user information from a proxy URL before it is shown in a support diagnostic."""
+    import re
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", value)
+    start = scheme.end() if scheme else 0
+    # Up to the last "@", as urllib reads a proxy: a password may hold "#", "?", "/" or "@" without being encoded,
+    # and such a setting works. Nothing is parsed, so a malformed value is shown rather than stopping the check.
+    at = value.rfind("@")
+    return f"{value[:start]}***{value[at:]}" if at >= start else value
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Offline environment and security self-check: zero API calls, zero cost."""
     import os as _os
@@ -1035,7 +1046,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
     # 4. Proxy & tools
-    proxies = [f"{k}={_os.environ[k]}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+    proxies = [f"{k}={_proxy_display(_os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
                if _os.environ.get(k)]
     row(True, "proxy", ", ".join(proxies) if proxies else "none")
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
