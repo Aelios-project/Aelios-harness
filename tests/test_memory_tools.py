@@ -77,6 +77,22 @@ def test_actual_session_agent_exposes_memory_tools_and_native_calls(tmp_path, mo
         srv.close()
 
 
+def test_write_entry_defaults_to_the_auto_created_folder_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    work = tmp_path / "work"
+    work.mkdir()
+    directory = session.create(work, interactive=True, overrides={
+        "memory": {"vault": str(tmp_path / "vault"), "auto_remember": False}})
+    agent = Agent(directory)
+    agent.log_to_stderr = False
+    agent.start()
+    scope = agent.cfg["project_scope"]
+    assert scope.startswith("project:")
+    assert agent.cfg["project_id"]
+    made = json.loads(agent.tool_memory("write_entry", {"name": "Project default", "content": "here"}))
+    assert made["data"]["entry"]["scope"] == scope
+
+
 def test_scope_injection_is_single_stable_note_and_not_a_keyword_source(tmp_path, monkeypatch):
     home = tmp_path / "home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))

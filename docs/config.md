@@ -415,9 +415,19 @@ the scope-matched constant or keyword entries that fit the character budget. `gl
 After successful turns, only visible user and assistant text is archived. Thinking, signatures, encrypted content,
 tool calls, tool results, images, provider IDs, memory notes and picture summaries are removed.
 
+Starting a session in a real folder creates or reuses that folder's Project record unless the caller explicitly chose
+**No project** (`cwd=None`) or `project=False`. The session stores `project_id` and `project_scope`; the slug is
+immutable, so renaming the project does not move its memory. Opening an older session with harness tools, an empty
+`project_id`, an empty or `global` scope and an existing workdir adopts that folder's Project record in the same way. This only
+changes the session's scope: existing `global` entries stay global and no entries are migrated. The runtime loads the
+Project store lazily, so copied runtime-only and container sessions do not require it.
+
 The model can call `list_entries`, `recall`, `get_entry`, `search_chat`, `write_entry`, `edit_entry`, and `edit_core`.
-Writes are immediate, keep actor `ai` history, and update the Markdown vault. `/remember` asks the same model to save
-only durable decisions, preferences or pitfalls through an isolated sidechain. The same sidechain runs every six
+`write_entry` and `/remember` default to the current project scope, or `global` for **No project**; an explicit `global`
+scope is for entries shared everywhere. Writes are immediate, keep actor `ai` history, and update the Markdown vault.
+`/remember` asks the same model to save only durable decisions, preferences or pitfalls through an isolated sidechain.
+The Memory / Knowledge panel groups **Current project entries** and **Global shared entries**; both are editable and a
+new entry uses the current project scope unless the session has no project. The same sidechain runs every six
 completed turns and after 180 idle seconds by default. A `SKIP` answer or a failed sidechain leaves the main transcript
 unchanged. One-shot headless runs persist the every-N counter in the session and run a due pass synchronously before
 exit; the idle timer needs a long-lived CLI/TUI/web process.

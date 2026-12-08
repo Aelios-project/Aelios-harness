@@ -15,6 +15,11 @@ All notable changes to Freehand are recorded here. The format follows
   disabled with `"grep": {"enabled": false}`.
 
 ### Fixed
+- Project memory now follows the folder a session runs in. Starting in a real folder creates or reuses its Project
+  record, so `write_entry` and `/remember` default to `project:<slug>`; **No project** sessions stay `global`.
+  Older sessions adopt their workdir's project on startup without moving existing global entries. The Memory /
+  Knowledge panel separates current project entries from editable global shared entries, and new entries default to
+  the current project scope.
 - Resumed sessions keep images that were already in the transcript instead of replacing them with a picture placeholder.
   Chat Completions requests also omit the default `detail: auto` on converted Responses images, matching the exact
   shape strict gateways expect; Responses requests keep `detail: auto`, which that API requires.
