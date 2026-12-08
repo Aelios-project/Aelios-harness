@@ -1306,8 +1306,10 @@ function showPictures(pictures, at) {
     if (pictures.length > 1) { heading.append(count); box.append(earlier, later); }
 
     let img = null;
-    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false;
+    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false, swipe = null;
     const pointers = new Map();
+    // The picture follows the finger toward a neighbour; past either end there is none, so it only gives a little.
+    const pull = () => !swipe ? 0 : pictures[at - Math.sign(swipe.dx)] ? swipe.dx : swipe.dx / 3;
     const fitScale = () => Math.min(1, stage.clientWidth / img.naturalWidth, stage.clientHeight / img.naturalHeight);
     const minScale = () => Math.min(.05, fitScale());
     const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
@@ -1322,7 +1324,7 @@ function showPictures(pictures, at) {
       img.style.maxWidth = img.style.maxHeight = "none";
       img.style.width = `${width}px`;
       img.style.height = `${height}px`;
-      img.style.transform = `translate(${x}px, ${y}px)`;
+      img.style.transform = `translate(${x + pull()}px, ${y}px)`;
       stage.classList.toggle("pannable", maxX > 0 || maxY > 0);
       percent.textContent = `${Math.max(1, Math.round(scale * 100))}%`;
       less.disabled = scale <= minScale();
@@ -1357,10 +1359,14 @@ function showPictures(pictures, at) {
       return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
     };
     stage.addEventListener("pointerdown", (event) => {
-      if (!loaded || event.button !== 0 || (event.pointerType !== "touch" && !stage.classList.contains("pannable"))) {
-        return;
-      }
+      const touch = event.pointerType === "touch", pannable = stage.classList.contains("pannable");
+      // A finger can still swipe past a picture that is loading or failed to; a mouse has the keys and buttons.
+      if (event.button !== 0 || (touch ? !loaded && pictures.length < 2 : !pannable)) return;
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      // One finger on a picture that fits has nothing to pan, so it steps instead. A second finger makes it a pinch.
+      const swiping = touch && pointers.size === 1 && pictures.length > 1 && !pannable;
+      if (swipe && !swiping) { swipe = null; paint(); }
+      if (swiping) swipe = { x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
       stage.setPointerCapture(event.pointerId);
       stage.classList.add("dragging");
       if (pointers.size > 1) { pinched = true; event.stopPropagation(); }
@@ -1372,12 +1378,23 @@ function showPictures(pictures, at) {
       const after = gesture(), dx = after.x - before.x, dy = after.y - before.y;
       if (pointers.size > 1 && before.distance > 0) {
         zoom(scale * after.distance / before.distance, before.x, before.y, dx, dy);
+      } else if (swipe) {
+        swipe.dx = event.clientX - swipe.x; swipe.dy = event.clientY - swipe.y;
+        paint();
       } else { x += dx; y += dy; paint(); }
     });
     const release = (event) => {
       if (!pointers.delete(event.pointerId)) return;
       if (pinched) event.stopPropagation();
       if (!pointers.size) { stage.classList.remove("dragging"); pinched = false; }
+      const swiped = swipe;
+      swipe = null;
+      if (!swiped) return;
+      // A swipe is a deliberate sideways stroke that ends on the screen; a cancelled or short one springs back.
+      const by = event.type === "pointerup" && Math.abs(swiped.dx) >= 48 && Math.abs(swiped.dx) > Math.abs(swiped.dy)
+        ? -Math.sign(swiped.dx) : 0;
+      if (by && pictures[at + by]) show(at + by);
+      else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
     const show = (next) => {
@@ -1391,7 +1408,7 @@ function showPictures(pictures, at) {
       // A disabled button swallows the keys pressed on it, so focus moves to the one that still steps.
       if (held === earlier && earlier.disabled) later.focus();
       if (held === later && later.disabled) earlier.focus();
-      loaded = false; fitted = true; scale = 1; x = y = 0;
+      loaded = false; fitted = true; scale = 1; x = y = 0; swipe = null;
       pointers.clear();
       stage.classList.remove("pannable", "dragging");
       percent.textContent = "—";

@@ -10,6 +10,8 @@ All notable changes to Freehand are recorded here. The format follows
 - The browser's image preview steps through the images shown together: the images of one reply, the attachments
   of one message, or the images waiting in the composer. Use the arrows at the sides or the Left and Right keys;
   a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
+- On a touch screen, swiping left or right in the image preview steps to the next or previous image. A zoomed
+  image still pans under one finger.
 
 ### Fixed
 - Math in the browser interface covers much more of what models write (#376). Short formulas such as `$f(x)$`,
