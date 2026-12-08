@@ -417,6 +417,28 @@ def test_memory_panel_renders_and_saves_white_box_files(client, chrome_page, iso
                      "memField('New entry content').value = 'Created in the panel.'; memClick('Create entry');")
     wait_until(lambda: (isolated_home / "memory" / "entries" / "Browser entry.md").is_file(),
                what="the entry file to be written")
+    chrome_page.wait_for("memPanel().textContent.includes('Current project entries') && "
+                         "memPanel().textContent.includes('Global shared entries')")
+    groups = chrome_page.eval("""[...memPanel().querySelectorAll('.memory-group')].map((group) => ({
+      title: group.querySelector('h3')?.textContent || '',
+      text: group.textContent,
+    }))""")
+    assert any("Current project entries" in group["title"] and "Browser entry" in group["text"]
+               for group in groups)
+    assert any("Global shared entries" in group["title"] and "Browser entry" not in group["text"]
+               for group in groups)
+    assert chrome_page.eval("""(() => {
+      const card = memPanel().querySelector('.memory-entry');
+      const area = card?.querySelector('textarea');
+      const save = card?.querySelector('.settings-actions button');
+      if (!area || save?.textContent !== 'Save entry') return false;
+      const style = getComputedStyle(area);
+      const areaRect = area.getBoundingClientRect();
+      const buttonRect = save.getBoundingClientRect();
+      return style.resize === 'vertical' && !style.fontFamily.includes('monospace') &&
+        areaRect.width > 0 && areaRect.width >= card.getBoundingClientRect().width - 40 &&
+        buttonRect.height > 0 && buttonRect.top >= areaRect.bottom;
+    })()""") is True
     chrome_page.eval("""
       const box = memPanel().querySelector('.memory-knowledge');
       box.querySelector('textarea').value = '# Guide\\nEdited in the panel.';

@@ -273,7 +273,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   Advanced (the defaults new conversations start with) and About.
 - **Projects.** The sidebar lists the folders you have worked in, each with its sessions. `+` beside "Projects"
   adds a folder; `+` beside a project starts a session in it; its menu takes it off the list (the sessions stay,
-  and working there again brings it back). "New conversation" starts one in the project you are in.
+  and working there again brings it back). "New conversation" starts one in the project you are in. Starting a
+  session in a real folder creates or reuses a Project record for that folder, so its memory scope is the stable
+  `project:<slug>`. Renaming the project does not move that scope. **No project** sessions stay `global`.
 - **Sessions.** Search (the magnifier, across Conversations and Projects; it finds projects by name too), rename
   (F2, or Enter on the title), pin to the top, archive (off the list; the Conversations or project menu lists them,
   and search still finds them),
@@ -404,12 +406,15 @@ and a plaintext copy is saved in the session's `handoffs/` directory. See
 
 New sessions keep `core.md` and `entries/<title>.md` in `$FREEHAND_HOME/memory` (or the configured Lite vault),
 with a compatible SQLite index at `.aelios-lite/index.db`. Each turn injects the core and scope-matched constant or
-keyword entries, then archives only visible user and assistant text. `/remember` runs the same model on an isolated
-sidechain to save durable decisions, preferences or pitfalls; automatic checks run every six turns and after 180
-idle seconds by default. One-shot headless runs persist the every-N counter and run a due pass before exiting, while
-the idle timer needs a long-lived process. Set `memory.enabled` to `false` to turn this off for a session, or set
-`memory.vault` to an existing Lite vault. `memory.context_budget`, `auto_archive`, `auto_remember`, `remember_every`, and
-`remember_idle_s` are configurable. See [configuration](config.md#white-box-memory).
+keyword entries, then archives only visible user and assistant text. `core.md` and entries marked `global` are shared
+everywhere; project entries are separate. The Memory / Knowledge panel groups **Current project entries** and
+**Global shared entries**, and both remain editable. New entries default to the current project scope; a **No project**
+session defaults to `global`. `/remember` and the model's `write_entry` tool use the same default. `/remember` runs
+the same model on an isolated sidechain to save durable decisions, preferences or pitfalls; automatic checks run every
+six turns and after 180 idle seconds by default. One-shot headless runs persist the every-N counter and run a due pass
+before exiting, while the idle timer needs a long-lived process. Set `memory.enabled` to `false` to turn this off for a
+session, or set `memory.vault` to an existing Lite vault. `memory.context_budget`, `auto_archive`, `auto_remember`,
+`remember_every`, and `remember_idle_s` are configurable. See [configuration](config.md#white-box-memory).
 
 ### Legacy rolling summaries
 

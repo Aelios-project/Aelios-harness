@@ -2643,10 +2643,62 @@ class Agent:
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
         self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
 
+    def _bind_project_scope(self) -> None:
+        """Give an older session its folder's Project scope without moving any existing memory.
+
+        The runtime is also copied into containers without the outer freehand package, so the Project store is a
+        best-effort lazy import. Preserve explicit scopes and sessions marked "No project" (session.json project=null).
+        """
+        if not self.cfg.get("harness_tools") or self.cfg.get("project_id") or self.cfg.get("project_scope_explicit"):
+            return
+        scope = self.cfg.get("project_scope")
+        if isinstance(scope, str) and scope.strip() and scope.strip() != "global":
+            return
+        try:
+            info = read_json(self.h / "session.json", None)
+        except (OSError, ValueError):
+            info = None
+        if isinstance(info, dict) and "project" in info and info.get("project") is None:
+            return
+        folder = info.get("project") if isinstance(info, dict) else None
+        raw = folder if isinstance(folder, str) and folder.strip() else self.cfg.get("workdir")
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        try:
+            if not Path(raw).expanduser().is_dir():
+                return
+        except (OSError, RuntimeError, TypeError):
+            return
+        try:
+            from freehand import projects
+            ensure = getattr(projects, "ensure_for_path", None)
+            record = ensure(raw) if callable(ensure) else None
+        except Exception:  # noqa: BLE001 - a copied runtime has no outer project store; old sessions stay global
+            return
+        if not isinstance(record, dict) or not record.get("slug"):
+            return
+        bound = str(record.get("scope") or "")
+        if not bound:
+            return
+        self.cfg["project_id"] = str(record["slug"])
+        self.cfg["project_scope"] = bound
+        try:
+            write_json(self.h / "config.json", self.cfg)
+        except OSError:
+            pass
+        if isinstance(info, dict):
+            info["project_id"] = str(record["slug"])
+            info["project_scope"] = bound
+            try:
+                write_json(self.h / "session.json", info)
+            except OSError:
+                pass
+
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
         resumed = self.load_state()
         self.load_config()
+        self._bind_project_scope()
         previous = getattr(self, "provider", None)
         if hasattr(previous, "close"):
             previous.close()

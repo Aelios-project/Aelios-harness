@@ -348,6 +348,8 @@ class Workbench:
             payload = store.entry_payload(entry)
             payload["path"] = store.entry_file_path(entry)
             entries.append(payload)
+        project_entries = [entry for entry in entries if entry["scope"] == scope] if scope != "global" else []
+        global_entries = [entry for entry in entries if entry["scope"] == "global"]
         knowledge = []
         if record:
             for item in projects.list_knowledge(record):
@@ -366,6 +368,8 @@ class Workbench:
             "instructions": {"path": str(projects.instructions_path(record)),
                              "content": projects.read_instructions(record)} if record else None,
             "entries": entries,
+            "project_entries": project_entries,
+            "global_entries": global_entries,
             "knowledge": knowledge,
             "history": projects.history(record) if record else [],
         }

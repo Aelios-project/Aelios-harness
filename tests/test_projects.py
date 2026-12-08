@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from freehand import projects, session
+from freehand.runtime import memory
+from freehand.runtime.agent import Agent
 from test_server import Client
 
 
@@ -50,6 +53,133 @@ def test_slug_is_immutable_scope_and_paths_are_unique(repo, tmp_path):
     assert info["project_id"] == "same-name"
     # Renaming must not move memory for sessions created afterwards either.
     assert session.new_config(repo, interactive=True)["project_scope"] == "project:same-name"
+
+
+def test_ensure_for_path_creates_once_and_reuses(repo, tmp_path):
+    home = tmp_path / "home"
+    first = projects.ensure_for_path(repo, home=home)
+    second = projects.ensure_for_path(repo, home=home)
+    assert first["name"] == repo.name
+    assert first["path"] == str(repo.resolve())
+    assert second["slug"] == first["slug"]
+    assert len(projects.list_projects(home=home)) == 1
+
+
+def test_ensure_for_path_is_safe_for_concurrent_callers(repo, tmp_path):
+    home = tmp_path / "home"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        records = list(pool.map(lambda _: projects.ensure_for_path(repo, home=home), range(8)))
+    assert {record["slug"] for record in records} == {records[0]["slug"]}
+    assert len(projects.list_projects(home=home)) == 1
+
+
+def test_session_create_makes_and_reuses_the_folder_project(repo):
+    one = session.create(repo, interactive=True)
+    record = projects.find_by_path(repo)
+    assert record is not None
+    two = session.create(repo, interactive=True)
+    first = json.loads((one / "config.json").read_text())
+    second = json.loads((two / "config.json").read_text())
+    assert first["project_id"] == second["project_id"] == record["slug"]
+    assert first["project_scope"] == second["project_scope"] == record["scope"]
+    assert json.loads((two / "session.json").read_text())["project_id"] == record["slug"]
+    assert len(projects.list_projects()) == 1
+
+
+def test_no_project_and_project_false_stay_global_even_after_agent_start(repo):
+    sessions = [session.create(None, interactive=True),
+                session.create(repo, interactive=True, project=False)]
+    for directory in sessions:
+        agent = Agent(directory)
+        agent.log_to_stderr = False
+        agent.start()
+        config = json.loads((directory / "config.json").read_text())
+        assert config["project_id"] is None
+        assert config["project_scope"] == "global"
+        assert json.loads((directory / "session.json").read_text())["project_id"] is None
+    assert projects.list_projects() == []
+
+
+@pytest.mark.parametrize("scope", ["project:custom", "global"])
+def test_explicit_project_scope_is_not_replaced_by_the_folder_project(repo, scope):
+    directory = session.create(repo, interactive=True, overrides={"project_scope": scope})
+    agent = Agent(directory)
+    agent.log_to_stderr = False
+    agent.start()
+    config = json.loads((directory / "config.json").read_text())
+    assert config["project_id"] is None
+    assert config["project_scope"] == agent.cfg["project_scope"] == scope
+    assert projects.list_projects() == []
+
+
+def test_worktree_session_and_legacy_backfill_bind_original_project(repo, tmp_path):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    metadata = {"project": str(repo), "branch": "feat", "base": "main"}
+    directory = session.create(worktree, interactive=True, worktree=metadata)
+    record = projects.find_by_path(repo)
+    assert record is not None
+    config = json.loads((directory / "config.json").read_text())
+    assert config["project_id"] == record["slug"]
+    assert config["project_scope"] == record["scope"]
+    assert projects.find_by_path(worktree) is None
+
+    legacy = session.create(worktree, interactive=True, worktree=metadata)
+    config_path = legacy / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(project_id=None, project_scope="global")
+    config_path.write_text(json.dumps(config))
+    info_path = legacy / "session.json"
+    info = json.loads(info_path.read_text())
+    assert info["project"] == str(repo)
+    info.pop("project_id")
+    info_path.write_text(json.dumps(info))
+
+    agent = Agent(legacy)
+    agent.log_to_stderr = False
+    agent.start()
+    assert agent.cfg["project_id"] == record["slug"]
+    assert agent.cfg["project_scope"] == record["scope"]
+    saved = json.loads(config_path.read_text())
+    assert saved["project_id"] == record["slug"]
+    assert saved["project_scope"] == record["scope"]
+    assert [item["path"] for item in projects.list_projects()] == [str(repo.resolve())]
+
+
+def test_agent_start_backfills_legacy_session_without_moving_global_memory(repo, tmp_path):
+    vault = tmp_path / "vault"
+    store = memory.MemoryStore(vault)
+    global_entry = store.create_entry({"name": "Old global", "content": "shared", "scope": "global"},
+                                      actor="user")
+    store.close()
+    directory = session.create(repo, interactive=True, project=False,
+                               overrides={"memory": {"vault": str(vault)}})
+    info_path = directory / "session.json"
+    info = json.loads(info_path.read_text())
+    info.pop("project", None)                 # older session.json files predate the project field
+    info.pop("project_id", None)
+    info_path.write_text(json.dumps(info))
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(project_id=None, project_scope="global")
+    config_path.write_text(json.dumps(config))
+
+    agent = Agent(directory)
+    agent.log_to_stderr = False
+    agent.start()
+
+    record = projects.find_by_path(repo)
+    assert record is not None
+    config = json.loads(config_path.read_text())
+    assert config["project_id"] == record["slug"]
+    assert config["project_scope"] == record["scope"]
+    saved = json.loads(info_path.read_text())
+    assert saved["project_id"] == record["slug"]
+    assert saved["project_scope"] == record["scope"]
+    store = memory.MemoryStore(vault)
+    assert store.get_entry(global_entry["id"])["scope"] == "global"
+    assert store.list_entries(scope=record["scope"], scope_only=True)["total"] == 0
+    store.close()
 
 
 def test_explicit_home_keeps_metadata_and_knowledge_outside_repo(repo, tmp_path):
@@ -163,7 +293,7 @@ def test_project_api_threads_and_memory_panel(client, repo, tmp_path):
                                                      "content": "# Core\nShared."})[0] == 200
     status, written = client.request("/api/workbench/memory", {
         "session": first["id"], "target": "entry", "name": "House rule",
-        "content": "Use tests.", "scope": f"project:{slug}", "keywords": ["tests"]})
+        "content": "Use tests.", "keywords": ["tests"]})
     assert status == 200, written
     assert client.request("/api/workbench/memory", {
         "session": first["id"], "target": "knowledge", "path": "notes.md",
@@ -190,6 +320,36 @@ def test_project_api_threads_and_memory_panel(client, repo, tmp_path):
     assert [e["name"] for e in panel["entries"]] == ["House rule"]
     assert [k["path"] for k in panel["knowledge"]] == ["notes.md"]
     assert panel["core"]["content"] == "# Core\nShared."
+
+    status, shared = client.request("/api/workbench/memory", {
+        "session": first["id"], "target": "entry", "name": "Shared fact",
+        "content": "Everywhere.", "scope": "global"})
+    assert status == 200, shared
+    status, panel = client.request(f"/api/workbench/memory?session={first['id']}")
+    assert status == 200
+    assert [e["name"] for e in panel["project_entries"]] == ["House rule"]
+    assert [e["name"] for e in panel["global_entries"]] == ["Shared fact"]
+    assert {e["name"] for e in panel["entries"]} == {"House rule", "Shared fact"}
+    status, edited = client.request("/api/workbench/memory", {
+        "session": first["id"], "target": "entry", "id": shared["id"],
+        "name": "Shared fact", "content": "Edited everywhere.", "scope": "global"})
+    assert status == 200, edited
+    assert store.get_entry(shared["id"])["content"] == "Edited everywhere."
+
+
+def test_no_project_memory_panel_defaults_new_entries_to_global(client):
+    status, made = client.request("/api/sessions", {"project": None})
+    assert status == 200, made
+    sid = made["id"]
+    state = client.request(f"/api/workbench/memory?session={sid}")[1]
+    assert state["scope"] == "global" and state["project"] is None
+    assert state["project_entries"] == [] and state["global_entries"] == []
+    status, written = client.request("/api/workbench/memory", {
+        "session": sid, "target": "entry", "name": "Global note", "content": "No project."})
+    assert status == 200, written
+    state = client.request(f"/api/workbench/memory?session={sid}")[1]
+    assert [entry["name"] for entry in state["project_entries"]] == []
+    assert [entry["name"] for entry in state["global_entries"]] == ["Global note"]
 
 
 def test_other_project_entries_are_not_visible_in_memory_panel(client, repo, tmp_path):

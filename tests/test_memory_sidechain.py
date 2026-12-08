@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from fakes import FakeResponses, call, say
-from freehand import control, session
+from freehand import control, projects, session
 from freehand.runtime import memory
 from freehand.runtime.agent import Agent
 
@@ -35,9 +35,11 @@ def make_agent(tmp_path: Path, server: FakeResponses, **overrides) -> Agent:
 
 
 def write_call(name="架构决定", content="使用 AGPL", scope="project:demo", refs=None, call_id="memory-1"):
+    arguments = {"name": name, "content": content, "refs": refs or ["file:pyproject.toml:1"]}
+    if scope is not None:
+        arguments["scope"] = scope
     return {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": "write_entry",
-            "arguments": json.dumps({"name": name, "content": content, "scope": scope,
-                                     "refs": refs or ["file:pyproject.toml:1"]})}
+            "arguments": json.dumps(arguments)}
 
 
 def edit_core_call(call_id="memory-core"):
@@ -326,24 +328,29 @@ def test_manual_tui_and_web_remember_commands_do_not_submit_a_message(tmp_path, 
     app.refresh = lambda: None
     app.command("/remember")
 
-    write = write_call(name="Web 记忆", content="来自 web")
+    write = write_call(name="Web 记忆", content="来自 web", scope=None)
     server_fake = FakeResponses([[write], [say("SKIP")]])
     client = Client(tmp_path)
     try:
         session.save_setting("api_base", server_fake.url)
         session.set_trust(tmp_path, True)
+        record = projects.create("Web remember", tmp_path)
         status, made = client.request("/api/sessions", {})
         assert status == 200
         ctrl = client.hub.controller(made["id"])
         ctrl.agent.cfg["memory"]["vault"] = str(tmp_path / "web-vault")
         ctrl.agent.cfg["memory"]["auto_remember"] = False
-        ctrl.agent.cfg["project_scope"] = "project:demo"
         ctrl.agent._memory_store_instance = None
+        assert ctrl.agent.cfg["project_id"] == record["slug"]
+        assert ctrl.agent.cfg["project_scope"] == record["scope"]
         before = copy.deepcopy(ctrl.agent.items)
         status, data = client.request(f"/api/sessions/{made['id']}/remember", {})
         assert status == 200 and data["result"] is True and data["writes"] == 1
         assert ctrl.agent.items == before
         assert (tmp_path / "web-vault" / "entries" / "Web 记忆.md").exists()
+        entries = ctrl.agent.memory_store().list_entries(
+            scope=record["scope"], scope_only=True, include_disabled=True)["entries"]
+        assert [entry["name"] for entry in entries] == ["Web 记忆"]
         source = (Path(server.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
         assert '["/remember"' in source
     finally:

@@ -24,6 +24,66 @@
 .wb-field input, .wb-field textarea { width: 100%; min-width: 0; border: 1px solid var(--hair); border-radius: 6px;
   padding: 9px; font: inherit; font-size: 13px; color: var(--ink); background: var(--bg); }
 .wb-field textarea { min-height: 95px; resize: vertical; font-family: var(--mono); }
+/* A memory entry is one quiet card: title, provenance, a readable Markdown editor, then its own save row. */
+body .workbench .card.memory-entry {
+  display: flex; flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 10px;
+  box-sizing: border-box; width: 100%; min-width: 0; min-height: 0; margin: 0; padding: 14px;
+  background: var(--glass, var(--set-card, var(--raised)));
+  border: 1px solid var(--glass-line, var(--set-line, var(--hair))); border-radius: 12px;
+  box-shadow: var(--glass-shadow, none); text-align: left;
+}
+body .workbench .memory-entry > .wb-field {
+  display: flex; flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 6px;
+  width: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0;
+  background: none; border: 0; border-radius: 0; font-size: 12px; color: var(--muted); text-align: left;
+}
+body .workbench .memory-entry > .wb-field > span {
+  flex: none; font-size: 12px; font-weight: 500; color: var(--muted);
+}
+.workbench .memory-entry .wb-field input,
+.workbench .memory-entry .wb-field textarea {
+  box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; margin: 0;
+  border: 1px solid var(--hair); border-radius: 8px; background: var(--glass, var(--bg));
+  color: var(--ink); font: 13px/1.55 var(--sans);
+}
+.workbench .memory-entry .wb-field input { height: 36px; padding: 7px 10px; }
+.workbench .memory-entry .wb-field textarea {
+  min-height: 120px; padding: 10px 12px; resize: vertical; line-height: 1.6;
+}
+.workbench .memory-entry .wb-field input:focus,
+.workbench .memory-entry .wb-field textarea:focus {
+  outline: none; border-color: var(--muted); background: var(--glass-strong, var(--bg)); box-shadow: var(--ring);
+}
+.workbench .memory-entry-meta {
+  margin: 0; color: var(--faint); font-size: 11.5px; overflow-wrap: anywhere;
+}
+.workbench .memory-entry .settings-actions {
+  flex-wrap: wrap; justify-content: flex-end; gap: 8px; width: 100%; box-sizing: border-box;
+  margin: 0; padding: 10px 0 0; border-top: 1px solid var(--hair);
+}
+.workbench .memory-entry .settings-actions .note {
+  min-width: 0; margin-right: auto; font-size: 12px; overflow-wrap: anywhere;
+}
+.workbench .memory-entry .settings-actions .btn {
+  height: 32px; min-height: 32px; padding: 0 12px;
+  border: 1px solid var(--glass-line, var(--hair)); border-radius: 8px;
+  background: var(--glass, var(--raised)); color: var(--ink);
+  font: 500 12.5px/1 var(--sans); box-shadow: none;
+}
+.workbench .memory-entry .settings-actions .btn:hover {
+  background: var(--hover); border-color: var(--muted);
+}
+.workbench .memory-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.workbench .memory-group-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.workbench .memory-group-head h3 { margin: 8px 0 0; font-size: 14px; }
+.workbench .memory-group-head p {
+  margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere;
+}
+@media (max-width: 420px) {
+  body .workbench .card.memory-entry { padding: 12px; }
+  .workbench .memory-entry .settings-actions .note { flex-basis: 100%; }
+  .workbench .memory-entry .settings-actions .btn { margin-left: auto; }
+}
 .wb-error { color: var(--bad, #b42318); white-space: pre-wrap; overflow-wrap: anywhere; }
 .wb-summary { font-weight: 600; }
 .wb-breadcrumb { display: flex; align-items: center; gap: 8px; min-width: 0; }

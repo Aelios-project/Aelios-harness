@@ -506,17 +506,18 @@
         const data = await request("memory", {}, sid);
         if (!active(body)) return;
         body.replaceChildren();
-        const scope = el("p", "lede", `${tr("Memory scope", "记忆作用域")}: ${data.scope}`);
-        scope.dataset.scope = data.scope;
+        const scopeValue = data.scope || "global";
+        const scope = el("p", "lede", `${tr("Memory scope", "记忆作用域")}: ${scopeValue}`);
+        scope.dataset.scope = scopeValue;
         body.append(scope);
         if (data.project) {
           body.append(text(`${data.project.name} · ${data.project.path}`, "sub"));
-        } else {
+        } else if (scopeValue === "global") {
           body.append(text(tr("This conversation uses global memory only.",
             "此会话仅使用全局记忆。"), "sub"));
         }
         const core = area("core.md", data.core.content, 10);
-        body.append(heading("core.md"), core.wrap,
+        body.append(heading(`core.md · ${tr("Global shared", "全局共享")}`), core.wrap,
           actions(tr("Shared by every project.", "所有项目共享。"),
             button(tr("Save core.md", "保存 core.md"), async () => {
               await post("memory", { target: "core", content: core.input.value }, sid);
@@ -533,36 +534,56 @@
         }
         body.append(heading(tr("World book entries", "世界书条目"),
           button(tr("Refresh", "刷新"), () => draw())));
-        if (!data.entries.length) {
-          body.append(text(tr("No entries in this scope yet.", "此作用域还没有条目。"), "lede empty"));
-        }
-        for (const entry of data.entries) {
+        const entryCard = (entry) => {
           const box = el("div", "card memory-entry");
           const title = field(tr("Entry title", "条目标题"), entry.name);
           const content = area(tr("Entry content", "条目内容"), entry.content, 8);
-          const meta = el("p", "sub", `${entry.scope} · ${entry.path}`);
+          const meta = el("p", "sub memory-entry-meta", `${entry.scope} · ${entry.path}`);
           const save = button(tr("Save entry", "保存条目"), async () => {
             await post("memory", { target: "entry", id: entry.id, name: title.input.value,
               content: content.input.value, scope: entry.scope }, sid);
             toast(tr("Entry saved", "条目已保存"));
           });
           box.append(title.wrap, meta, content.wrap, actions("", save));
-          body.append(box);
+          return box;
+        };
+        const entryGroup = (title, subtitle, entries, empty) => {
+          const group = el("section", "memory-group");
+          const head = el("div", "memory-group-head");
+          head.append(el("h3", "", title), el("p", "sub", subtitle));
+          group.append(head);
+          if (!entries.length) group.append(text(empty, "lede empty"));
+          for (const entry of entries) group.append(entryCard(entry));
+          body.append(group);
+        };
+        const allEntries = data.entries || [];
+        const projectEntries = data.project_entries || allEntries.filter((entry) =>
+          scopeValue !== "global" && entry.scope === scopeValue);
+        const globalEntries = data.global_entries || allEntries.filter((entry) => entry.scope === "global");
+        if (scopeValue !== "global") {
+          const projectName = data.project ? data.project.name : scopeValue;
+          entryGroup(`${tr("Current project entries", "当前项目条目")} · ${projectName}`,
+            scopeValue, projectEntries, tr("No project entries yet.", "当前项目还没有条目。"));
         }
+        entryGroup(tr("Global shared entries", "全局共享条目"), "global", globalEntries,
+          tr("No global shared entries yet.", "还没有全局共享条目。"));
         const freshTitle = field(tr("New entry title", "新条目标题"), "");
         const freshContent = area(tr("New entry content", "新条目内容"), "", 5);
-        body.append(heading(tr("New entry", "新建条目")), freshTitle.wrap, freshContent.wrap,
-          actions(tr("Created in this memory scope.", "在当前记忆作用域创建。"),
+        const freshScope = scopeValue !== "global" ? scopeValue : "global";
+        const fresh = el("div", "card memory-entry memory-new-entry");
+        fresh.append(freshTitle.wrap, freshContent.wrap,
+          actions(`${tr("New entries use", "新条目使用")}: ${freshScope}`,
             button(tr("Create entry", "创建条目"), async () => {
               if (!freshTitle.input.value.trim()) {
                 toast(tr("Give the entry a title.", "请填写条目标题。"));
                 return;
               }
               await post("memory", { target: "entry", name: freshTitle.input.value.trim(),
-                content: freshContent.input.value }, sid);
+                content: freshContent.input.value, scope: freshScope }, sid);
               toast(tr("Entry created", "条目已创建"));
               await draw();
             })));
+        body.append(heading(tr("New entry", "新建条目")), fresh);
         if (data.project) {
           body.append(heading(tr("Knowledge files", "知识文件")));
           if (!data.knowledge.length) {

@@ -6,14 +6,21 @@ project never changes its scope or moves its files.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from freehand.runtime import auth
+
+try:
+    import fcntl
+except ImportError:                                     # Windows: the process-local lock still serializes callers
+    fcntl = None  # type: ignore[assignment]
 
 SLUG_MAX = 48
 NAME_MAX = 200
@@ -59,6 +66,24 @@ def _root(home: Path | str | None = None, create: bool = False) -> Path:
     if create:
         root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
+
+
+_PROCESS_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _projects_lock(home: Path | str | None = None) -> Iterator[None]:
+    """Serialize project creation across threads and local processes, so one folder gets one record."""
+    root = _root(home, create=True)
+    with _PROCESS_LOCK:
+        with (root / ".lock").open("a+") as stream:
+            if fcntl is not None:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def project_dir(slug: str, home: Path | str | None = None) -> Path:
@@ -159,6 +184,33 @@ def find_by_path(path: Path | str, home: Path | str | None = None) -> dict[str, 
     return None
 
 
+def ensure_for_path(path: Path | str, home: Path | str | None = None) -> dict[str, Any] | None:
+    """The Project for *path*, created from the folder when it has no record yet.
+
+    A missing or non-directory path does not get a new record. Existing records are reused, and the creation lock keeps
+    two sessions started together in one folder from making duplicate records.
+    """
+    try:
+        folder = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError):
+        return None
+    with _projects_lock(home):
+        existing = find_by_path(folder, home)
+        if existing:
+            return existing
+        if not folder.is_dir():
+            return None
+        name = folder.name.strip()[:NAME_MAX].strip() or "Project"
+        try:
+            return create(name, folder, home=home)
+        except ProjectError:
+            # Another creator may not use the lock (or an older one may have raced us): reuse its record.
+            existing = find_by_path(folder, home)
+            if existing:
+                return existing
+            raise
+
+
 def create(name: str, path: Path | str, *, slug: str | None = None,
            instructions: str | None = None, home: Path | str | None = None) -> dict[str, Any]:
     """Create a project record, its instructions.md and knowledge/. One project per canonical folder.
@@ -185,16 +237,16 @@ def create(name: str, path: Path | str, *, slug: str | None = None,
         raise ProjectError("This folder is already a project.")
     base = slugify(slug or name)
     existing = {record["slug"].casefold() for record in list_projects(home)}
+    root = _root(home, create=True)
     candidate = base
     number = 2
-    while candidate.casefold() in existing:
+    while candidate.casefold() in existing or (root / candidate).exists():
         suffix = f"-{number}"
         candidate = f"{base[:SLUG_MAX - len(suffix)]}{suffix}"
         number += 1
     text = "" if instructions is None else instructions
     if not isinstance(text, str) or len(text) > MAX_INSTRUCTIONS:
         raise ProjectError(f"Project instructions are at most {MAX_INSTRUCTIONS} characters.")
-    root = _root(home, create=True)
     directory = root / candidate
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "knowledge").mkdir()

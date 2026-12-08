@@ -607,8 +607,11 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     else:
         # An explicit runtime override (tests, embedded sessions) keeps its scope; ordinary sessions are global.
         explicit_scope = (overrides or {}).get("project_scope")
-        config["project_scope"] = (explicit_scope.strip() if isinstance(explicit_scope, str)
-                                   and explicit_scope.strip() else "global")
+        if isinstance(explicit_scope, str) and explicit_scope.strip():
+            config["project_scope"] = explicit_scope.strip()
+            config["project_scope_explicit"] = True
+        else:
+            config["project_scope"] = "global"
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     return config
 
@@ -638,7 +641,14 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     if project and project_record is None:
-        project_record = project_store.find_by_path(cwd)
+        # A real folder is a project for memory even before the sidebar has an explicit record: create or reuse
+        # its stable project:<slug>. Explicit Project arguments/overrides and No project keep their chosen scope.
+        requested_project = project_id or (overrides or {}).get("project_id")
+        explicit_scope = (overrides or {}).get("project_scope")
+        if not requested_project and not (isinstance(explicit_scope, str) and explicit_scope.strip()):
+            # A worktree is a thread of the project it was branched from, not a new project for its temp folder.
+            project_root = Path(worktree["project"]) if worktree and worktree.get("project") else cwd
+            project_record = project_store.ensure_for_path(project_root)
     config = new_config(cwd, interactive=interactive, overrides=overrides, project_record=project_record,
                         detect_project=False)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
