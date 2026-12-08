@@ -23,6 +23,9 @@ All notable changes to Freehand are recorded here. The format follows
   changed the same lines, nothing is restored until you choose **Revert anyway**, and **Put them back** (the next
   `/undo` in the terminal) restores your version afterwards. The terminal now records each turn's end as the browser
   does, so it gets the same protection.
+- The Linux desktop app (AppImage) finds the system CA file on distributions that keep it outside `/usr/lib/ssl`,
+  such as Arch-based Omarchy, so ChatGPT sign-in no longer fails with `CERTIFICATE_VERIFY_FAILED`. Certificate
+  checks stay on, and `SSL_CERT_FILE` or `SSL_CERT_DIR` still take precedence (#277).
 
 ## [0.1.3] - 2026-12-06
 

@@ -24,17 +24,33 @@ def test_runtime_and_desktop_versions_match_the_package():
     assert lock["packages"][""]["version"] == freehand.__version__
 
 
-@pytest.mark.parametrize("platform,has_bundle,overrides,expected_file", [
-    ("darwin", True, {}, "/etc/ssl/cert.pem"),
-    ("darwin", True, {"SSL_CERT_FILE": "/custom/roots.pem"}, "/custom/roots.pem"),
-    ("darwin", True, {"SSL_CERT_DIR": "/custom/roots"}, None),
-    ("darwin", False, {}, None),
-    ("linux", True, {}, None),
+DEBIAN_CA = "/etc/ssl/certs/ca-certificates.crt"
+
+
+@pytest.mark.parametrize("platform,present,defaults_exist,overrides,expected_file", [
+    ("darwin", {"/etc/ssl/cert.pem"}, True, {}, "/etc/ssl/cert.pem"),
+    ("darwin", {"/etc/ssl/cert.pem"}, True, {"SSL_CERT_FILE": "/custom/roots.pem"}, "/custom/roots.pem"),
+    ("darwin", {"/etc/ssl/cert.pem"}, True, {"SSL_CERT_DIR": "/custom/roots"}, None),
+    ("darwin", set(), True, {}, None),
+    # #277: the AppImage's OpenSSL looks under /usr/lib/ssl, which Arch-based systems such as Omarchy lack.
+    ("linux", {"/etc/ssl/cert.pem"}, False, {}, "/etc/ssl/cert.pem"),
+    ("linux", {DEBIAN_CA, "/etc/ssl/cert.pem"}, False, {}, DEBIAN_CA),
+    ("linux", {"/etc/ssl/cert.pem"}, True, {}, None),
+    ("linux", {"/etc/ssl/cert.pem"}, False, {"SSL_CERT_FILE": "/custom/roots.pem"}, "/custom/roots.pem"),
+    ("linux", {"/etc/ssl/cert.pem"}, False, {"SSL_CERT_DIR": "/custom/roots"}, None),
+    ("linux", set(), False, {}, None),
+    ("win32", {"/etc/ssl/cert.pem"}, False, {}, None),
 ])
-def test_desktop_cli_ca_bundle(monkeypatch, platform, has_bundle, overrides, expected_file):
+def test_desktop_cli_ca_bundle(monkeypatch, platform, present, defaults_exist, overrides, expected_file):
+    import ssl
     entry = Path(__file__).resolve().parents[1] / "desktop" / "bundle_entry.py"
     isfile = os.path.isfile
-    monkeypatch.setattr(os.path, "isfile", lambda p: has_bundle if p == "/etc/ssl/cert.pem" else isfile(p))
+    known = {"/etc/ssl/cert.pem", DEBIAN_CA}
+    monkeypatch.setattr(os.path, "isfile", lambda p: p in present if p in known else isfile(p))
+    found = "/usr/lib/ssl/cert.pem" if defaults_exist else None
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: ssl.DefaultVerifyPaths(
+        found, found and "/usr/lib/ssl/certs", "SSL_CERT_FILE", "/usr/lib/ssl/cert.pem", "SSL_CERT_DIR",
+        "/usr/lib/ssl/certs"))
     monkeypatch.setattr(os, "environ", dict(overrides))
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "argv", ["freehand", "models"])
