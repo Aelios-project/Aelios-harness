@@ -49,15 +49,18 @@ class SnapshotConflict(SnapshotError):
                          "places. Nothing was restored, so those changes are kept.")
 
 
-def store_for(workdir: Path) -> Path:
-    """The folder's snapshot repository, shared by every session that works in it."""
+def _freehand_home() -> Path:
     try:
         from freehand.runtime.auth import home
-        root = home()
+        return home()
     except ImportError:                              # pragma: no cover  (the runtime copied without its package)
-        root = Path.home() / ".freehand"
+        return Path.home() / ".freehand"
+
+
+def store_for(workdir: Path) -> Path:
+    """The folder's snapshot repository, shared by every session that works in it."""
     key = hashlib.sha256(str(workdir.resolve()).encode("utf-8")).hexdigest()[:16]
-    return root / "snapshots" / f"{workdir.resolve().name or 'root'}-{key}"
+    return _freehand_home() / "snapshots" / f"{workdir.resolve().name or 'root'}-{key}"
 
 
 class Snapshots:
@@ -129,8 +132,16 @@ class Snapshots:
             if not (self.git_dir / "HEAD").exists():
                 self._git("init", "-q")
                 (self.git_dir / "info").mkdir(exist_ok=True)
+                excludes = list(ALWAYS_LEFT_OUT)
+                try:
+                    rel_home = _freehand_home().resolve().relative_to(self.workdir.resolve())
+                except ValueError:
+                    rel_home = None
+                if rel_home is not None and rel_home.parts:
+                    # Runtime state can change while Git is reading the work tree.
+                    excludes.append("/" + _literal(rel_home.as_posix()) + "/")
                 with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
-                    f.write("\n".join(ALWAYS_LEFT_OUT) + "\n")
+                    f.write("\n".join(excludes) + "\n")
                 (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
                 self._borrow_objects()
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo

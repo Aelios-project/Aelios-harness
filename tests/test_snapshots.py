@@ -50,6 +50,26 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
 
 
+def test_snapshot_excludes_freehand_home_inside_the_workspace(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    freehand_home = work / "freehand [local]"
+    monkeypatch.setenv("FREEHAND_HOME", str(freehand_home))
+    journal = freehand_home / "memory" / "index.db-journal"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("temporary state")
+    session_dir = freehand_home / "session"
+    session_dir.mkdir()
+    snaps = Snapshots(session_dir, work)
+
+    commit = snaps.checkpoint("edit notes")
+    assert commit
+    journal.unlink()
+    (journal.parent / "index.db").write_text("updated state")
+    (work / "notes.txt").write_text("workspace change")
+
+    assert [file["path"] for file in snaps.diff(commit)["files"]] == ["notes.txt"]
+
+
 def test_snapshots_never_touch_the_projects_own_repository(tmp_path):
     work = tmp_path / "repo"
     work.mkdir()
