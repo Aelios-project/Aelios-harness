@@ -287,3 +287,109 @@ def test_zoom_limits_localization_and_observer_cleanup(page):
     key(page, '+')
     key(page, 'Escape')
     page.eval("ResizeObserver = NativeResizeObserver")
+
+
+def attach_in_order(page, sizes):
+    # Attachments arrive as their reads finish, so the smaller files would otherwise come first.
+    attach_images(page, sizes)
+    page.eval("(() => { const names = NAMES; "
+              "view.images.sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name)); drawThumbs(); })()"
+              .replace("NAMES", json.dumps([size[2] for size in sizes])))
+    page.wait_for("[...$('thumbs').querySelectorAll('img')].every(i => i.complete && i.naturalWidth)")
+
+
+def shown_picture(page):
+    return page.eval("[dialog.querySelector('.picture-name').textContent, "
+                     "dialog.querySelector('.picture-count')?.textContent ?? null]")
+
+
+def test_images_shown_together_step_with_buttons_and_arrow_keys(page):
+    page.set_viewport(900, 700)
+    attach_in_order(page, [(1800, 1200, 'one.png'), (600, 400, 'two.png'), (400, 900, 'three.png')])
+    click(page, '.image-preview')
+    assert_fitted(page)
+    assert shown_picture(page) == ['one.png', '1 / 3']
+    assert page.eval("dialog.querySelector('.picture-previous').disabled "
+                     "&& !dialog.querySelector('.picture-next').disabled")
+    key(page, 'ArrowLeft')                                   # nothing before the first
+    assert shown_picture(page) == ['one.png', '1 / 3']
+    key(page, 'ArrowRight')
+    assert shown_picture(page) == ['two.png', '2 / 3']
+    assert_fitted(page)
+    assert picture_rect(page)['width'] == 600
+    review_screenshots(page, 'image-step')
+    click(page, '.picture-next')
+    assert shown_picture(page) == ['three.png', '3 / 3']
+    assert_fitted(page)
+    # The button just pressed is disabled at the end; the keys still reach the viewer.
+    assert page.eval("dialog.querySelector('.picture-next').disabled "
+                     "&& document.activeElement === dialog.querySelector('.picture-previous')")
+    key(page, 'ArrowRight')
+    assert shown_picture(page) == ['three.png', '3 / 3']
+    key(page, 'ArrowLeft')
+    key(page, 'ArrowLeft')
+    assert shown_picture(page) == ['one.png', '1 / 3']
+    # A picture larger than the window keeps the arrows for panning, and the buttons still step.
+    picture_rect(page)
+    click(page, '.picture-actual')
+    before = picture_rect(page)
+    key(page, 'ArrowRight')
+    assert picture_rect(page)['left'] == pytest.approx(before['left'] - 40, abs=1)
+    assert shown_picture(page) == ['one.png', '1 / 3']
+    click(page, '.picture-next')
+    assert shown_picture(page) == ['two.png', '2 / 3']
+    assert_fitted(page)
+    page.eval("freehandLanguage('zh')")
+    assert page.eval("dialog.querySelector('.picture-next').getAttribute('aria-label')") == '下一张'
+    assert page.eval("dialog.querySelector('.picture-previous').title") == '上一张'
+    for width, height in [(390, 700), (320, 620)]:
+        page.set_viewport(width, height)
+        assert_fitted(page)
+        assert page.eval("[...dialog.querySelectorAll('button')].every(b => {const r=b.getBoundingClientRect(); "
+                         "return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight;})")
+    key(page, 'Escape')
+    assert page.eval("!dialog.open && view.images.length === 3")
+
+
+def test_stepping_stays_within_one_message_or_reply_and_passes_a_broken_image(page):
+    attach_in_order(page, [(300, 200, 'a.png'), (200, 300, 'b.png'), (240, 240, 'c.png')])
+    page.eval("""(() => {
+      const [a, b, c] = view.images.map(image => image.url);
+      const replies = [[a, b], [c]].map(urls => {
+        const say = el('div', 'say');
+        for (const url of urls) {
+          const img = el('img', 'md-img');
+          img.src = url; img.alt = 'reply image';
+          say.append(img);
+        }
+        return say;
+      });
+      log.replaceChildren(userNode({text:'Two of them', pics:[a, b]}), ...replies);
+    })()""")
+    click(page, '#log .pics img:nth-child(2)')
+    assert shown_picture(page) == ['attached image', '2 / 2']
+    assert picture_rect(page)['width'] == 200
+    key(page, 'ArrowLeft')
+    assert picture_rect(page)['width'] == 300
+    key(page, 'Escape')
+    page.eval("viewPicture({target: document.querySelector('#log .say img')})")
+    assert shown_picture(page) == ['reply image', '1 / 2']
+    key(page, 'Escape')
+    # One picture alone has nothing to step to.
+    page.eval("viewPicture({target: document.querySelector('#log .say:last-child img')})")
+    picture_rect(page)
+    assert page.eval("!dialog.querySelector('.picture-step') && !dialog.querySelector('.picture-count')")
+    key(page, 'ArrowRight')
+    assert picture_rect(page)['width'] == 240
+    key(page, 'Escape')
+    page.eval("view.images.splice(1, 1, {name:'Missing.png', url:'data:image/png;base64,invalid'}); drawThumbs()")
+    click(page, '.image-preview')
+    picture_rect(page)
+    key(page, 'ArrowRight')
+    page.wait_for("Boolean(dialog.querySelector('.picture-error'))")
+    assert shown_picture(page) == ['Missing.png', '2 / 3']
+    assert page.eval("dialog.querySelector('.picture-zoom-in').disabled")
+    key(page, 'ArrowRight')
+    assert shown_picture(page) == ['c.png', '3 / 3']
+    assert picture_rect(page)['width'] == 240
+    assert page.eval("!dialog.querySelector('.picture-error')")

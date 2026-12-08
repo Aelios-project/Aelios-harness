@@ -6,6 +6,11 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The browser's image preview steps through the images shown together: the images of one reply, the attachments
+  of one message, or the images waiting in the composer. Use the arrows at the sides or the Left and Right keys;
+  a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
+
 ### Fixed
 - A session on an Anthropic-compatible endpoint (DeepSeek and others) no longer fails with HTTP 400 on every
   request after the model runs several commands in one step. The results of parallel tool calls now go out in
