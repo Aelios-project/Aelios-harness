@@ -89,7 +89,8 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
-  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(),
+  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
+  assetTimer: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -114,8 +115,9 @@ const readResponse = async (response) => {
 };
 
 async function api(path, body) {
-  const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
-                                              body: JSON.stringify(body) };
+  const headers = { ...window.freehandAuthHeaders() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
   let response;
   try {
     response = await fetch(path, options);
@@ -128,6 +130,75 @@ const GONE = "Freehand's server cannot be reached. Is `freehand web` still runni
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
+const withTicket = (path, ticket) => `${path}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket)}`;
+const authURL = (path) => {
+  if (!view.assetTicket) throw new Error("This conversation has no asset ticket; reopen it.");
+  return withTicket(path, view.assetTicket);
+};
+const scheduleAssetTicket = (id, expiresIn) => {
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  if (!(Number(expiresIn) > 0)) return;
+  view.assetTimer = setTimeout(() => { if (view.session === id) void refreshAssetTicket(id); },
+                               Math.max(250, Number(expiresIn) * 500));
+};
+// The ticket the page holds is given more time, not replaced: the URLs already built with it (an image not loaded
+// yet, the event stream when it reconnects) carry it, and a new one would leave them refused once the old ran out.
+const refreshAssetTicket = async (id) => {
+  const held = view.assetTicket, load = sessionLoad;
+  const current = () => view.session === id && load === sessionLoad;
+  try {
+    const scope = encodeURIComponent(`/api/sessions/${id}/`);
+    const data = await api(`/api/ticket?scope=${scope}&held=${encodeURIComponent(held)}`);
+    if (!current()) return;
+    view.assetTicket = data.ticket;
+    scheduleAssetTicket(id, data.expires_in);
+    // It had run out all the same (the computer slept past it): what the page built with it is refused now, so
+    // the session is loaded again, as it is after a lost connection.
+    if (data.ticket !== held) guard(openSession)(id);
+  } catch {
+    if (current()) view.assetTimer = setTimeout(() => { void refreshAssetTicket(id); }, 30000);
+  }
+};
+const exportSession = async (id, format = "") => {
+  try {
+    const blob = await fetchBlob(`/api/sessions/${id}/export${format ? `?format=${format}` : ""}`);
+    saveBlob(blob, `freehand-${id}.${format || "html"}`);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const downloadFile = async (sid, path, name) => {
+  try {
+    saveBlob(await fetchBlob(`/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`), name);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const fetchBlob = async (path) => {
+  let response;
+  try {
+    response = await fetch(path, { headers: window.freehandAuthHeaders() });
+  } catch {
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(data.error || `The server answered ${response.status}.`), data,
+                          { httpStatus: response.status });
+  }
+  return response.blob();
+};
+const saveBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  const a = el("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+};
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
@@ -138,7 +209,8 @@ const withCwd = (path) => view.cwd === undefined ? path
 const fetchConnectionModels = async (id) => {
   let response;
   try {
-    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`));
+    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
+                           { headers: window.freehandAuthHeaders() });
   } catch {
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
@@ -1171,7 +1243,7 @@ function userNode(ev) {
     const pics = el("div", "pics");
     for (const name of ev.pictures) {
       const img = el("img");
-      img.src = `/api/sessions/${view.session}/images/${name}`;
+      img.src = authURL(`/api/sessions/${view.session}/images/${name}`);
       img.alt = "attached image";
       img.loading = "lazy";
       pics.append(img);
@@ -1227,14 +1299,7 @@ async function fileMenu(anchor, sid, path, extra = []) {
       [info.reveal_label, () => fileAction(sid, path, "reveal")],
       ...extra,
       "-",
-      ["Download", () => {
-        const a = el("a");
-        a.href = `/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`;
-        a.download = info.name;
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }],
+      ["Download", () => { void downloadFile(sid, path, info.name); }],
       ["Copy path", () => copy(info.path, "file path copied")],
     ]);
   } catch (err) { toast(err.message); }
@@ -1469,7 +1534,7 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = `/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`;
+    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
   }
 }
 
@@ -2056,7 +2121,7 @@ function previewIcon(name, label, action) {
 function previewFile(sid, path) {
   if (sid !== view.session) return;
   if (isImagePath(path)) {
-    void showPicture(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`, baseName(path));
+    void showPicture(authURL(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`), baseName(path));
     return;
   }
   drawerRequest++;
@@ -2088,7 +2153,7 @@ function drawFilePreview() {
     tab.panel?.remove();
     activeFile = fileTabs.filter((t) => t.sid === tab.sid).at(-1) || null;
     if (activeFile) drawFilePreview(); else closeDrawer();
-    void showPicture(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`, tab.data.name);
+    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`), tab.data.name);
     return;
   }
   const focusTabs = $("drawer-tools").contains(document.activeElement);
@@ -2195,9 +2260,9 @@ function drawFilePreview() {
         actions.append(open);
       }
       if (tab.info) {
-        const download = el("a", "btn", "Download");
-        download.href = `/api/sessions/${tab.sid}/download?path=${encodeURIComponent(tab.path)}`;
-        download.download = tab.info.name;
+        const download = el("button", "btn", "Download");
+        download.type = "button";
+        download.addEventListener("click", () => { void downloadFile(tab.sid, tab.path, tab.info.name); });
         actions.append(download);
       }
       empty.append(actions);
@@ -2214,7 +2279,7 @@ function drawFilePreview() {
       const frame = el("iframe", "preview-pdf");
       frame.title = tab.data.name;
       // Keep Chromium's native, selectable PDF renderer; its navigation chrome is opt-in, not another nested app.
-      frame.src = `/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`
+      frame.src = authURL(`/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`)
         + `#toolbar=${tab.pdfControls ? 1 : 0}&navpanes=0&pagemode=none&view=FitH`;
       panel.classList.add("pdf-document");
       panel.append(frame);
@@ -3148,8 +3213,8 @@ function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
     [flags.archived ? "Unarchive" : "Archive", () => flagSession(id, "archived", !flags.archived)],
     [extra.length ? "More actions…" : "Export…", () => popMenu(anchor, [
       ...extra,
-      ["Export as a web page", () => { location.href = `/api/sessions/${id}/export`; }],
-      ["Export as Markdown", () => { location.href = `/api/sessions/${id}/export?format=md`; }],
+      ["Export as a web page", () => { void exportSession(id); }],
+      ["Export as Markdown", () => { void exportSession(id, "md"); }],
     ])],
     "-",
     ["Delete", () => deleteSession(id, title), "danger"],
@@ -3355,6 +3420,9 @@ let sessionReady = null;
 
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  view.assetTicket = "";
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
@@ -3474,6 +3542,9 @@ async function openSession(id, carry = false) {
     throw err;
   }
   if (!current()) return false;
+  if (!data.asset_ticket) throw new Error("This page is from a server that does not issue session tickets; reload it.");
+  view.assetTicket = String(data.asset_ticket);
+  scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
     closeDrawer();
     if (carry) {
@@ -3510,7 +3581,7 @@ async function openSession(id, carry = false) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(`/api/sessions/${id}/events`);
+    const stream = new EventSource(authURL(`/api/sessions/${id}/events`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;
@@ -3900,7 +3971,8 @@ async function attachStored(names) {
   drawThumbs();
   for (const read of reads) {
     try {
-      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`);
+      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`,
+                                   { headers: window.freehandAuthHeaders() });
       if (!response.ok) throw new Error("This image could not be read back");
       const blob = await response.blob();
       const data = await new Promise((resolve, reject) => {
@@ -3968,7 +4040,7 @@ function waitingNode(entry) {
     const pics = el("div", "pics");
     for (const image of entry.images) {
       const img = el("img");
-      img.src = image.url || `/api/sessions/${sid}/queued-images/${image.picture}`;
+      img.src = image.url || authURL(`/api/sessions/${sid}/queued-images/${image.picture}`);
       img.alt = image.name;
       pics.append(img);
     }
@@ -3985,7 +4057,8 @@ function waitingNode(entry) {
       // Read attachments before withdrawing: a failed read must leave the message safely in the queue.
       const images = await Promise.all((entry.images || []).map(async (image) => {
         if (image.data) return image;
-        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`);
+        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`,
+                                     { headers: window.freehandAuthHeaders() });
         if (!response.ok) throw new Error("This image could not be read back");
         const blob = await response.blob();
         const url = await new Promise((resolve, reject) => {
@@ -4136,7 +4209,7 @@ const COMMANDS = [
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
-   () => (view.session ? (location.href = at("export")) : toast("there is no session yet"))],
+   () => (view.session ? void exportSession(view.session) : toast("there is no session yet"))],
   ["/copy", "copy the model's last reply", () => copyLast()],
   ["/pin", "pin this session to the top of its project, or unpin it",
    () => (view.session ? flagSession(view.session, "pinned", !view.state.pinned) : toast("there is no session yet"))],
@@ -5207,7 +5280,7 @@ const tryAgain = guard(async (n, text) => {
   drawHistory(done.history);
   setState(done.state);
   const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => `/api/sessions/${view.session}/images/${name}`) : null;
+  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
   const sentState = view.state;
   try {
     await api(at("message"), { text, pictures });
