@@ -13,6 +13,12 @@ All notable changes to Freehand are recorded here. The format follows
 - On a touch screen, swiping left or right in the image preview steps to the next or previous image. A zoomed
   image still pans under one finger.
 
+### Security
+- `freehand web` no longer keeps its token in a cookie (#286). Cookies are shared by every port of a host, so any
+  other server on `127.0.0.1` (a dev server, Jupyter) received the token and could use it to run commands as you.
+  The page now keeps the token in its own storage and sends it in a header; images, PDF previews and the event
+  stream use a short-lived, read-only ticket instead.
+
 ### Fixed
 - `freehand models`, `freehand models --sync` and signing in work behind gateways that refuse urllib's default
   `User-Agent` (#364): those requests, and the reasoning check of `freehand check`, now identify themselves as
