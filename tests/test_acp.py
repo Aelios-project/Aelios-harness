@@ -448,6 +448,49 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
         proc.wait()
 
 
+def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
+    import fcntl
+    from freehand import acp, control
+    srv = FakeResponses([[say("sent the second time")]])
+    configure(srv)
+    out = []
+    server = acp.Server(out.append)
+
+    def ask(rid, method, params):
+        server.receive(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
+        deadline = time.monotonic() + 10
+        while not any(m.get("id") == rid for m in out):
+            assert time.monotonic() < deadline, "ACP response did not arrive"
+            time.sleep(.01)
+        return next(m for m in out if m.get("id") == rid)
+
+    try:
+        ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
+        ctl = server.sessions[sid].ctl
+        work = ctl.work
+
+        def taken_first(*args):
+            # another Freehand process takes the session after send() found it free and before the turn locks it
+            ctl.work = work
+            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
+                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                work(*args)
+
+        ctl.work = taken_first
+        prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
+        error = ask(3, "session/prompt", prompt)["error"]
+        assert error["code"] == -32000 and "not sent" in error["message"]
+        assert not srv.requests
+        assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
+        ctl.worker.join(5)
+        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
+    finally:
+        server.close()
+        srv.close()
+
+
 def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(monkeypatch):
     from freehand import acp
     read_end, write_end = os.pipe()                    # a client that never reads: the pipe fills, then nothing moves
