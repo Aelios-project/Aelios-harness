@@ -12,6 +12,14 @@ All notable changes to Freehand are recorded here. The format follows
   a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
 
 ### Fixed
+- Math in the browser interface covers much more of what models write (#376). Short formulas such as `$f(x)$`,
+  `$O(n)$`, `$-x$` and `$0$` are set as math; `|` and `\|` inside table math no longer split the cell or turn a
+  norm into an absolute value; display math works inside list items, before punctuation and as a bare
+  `\begin{equation}`. `\left|` is no longer drawn as a double bar, `\\[6pt]`, `\sqrt[a[0]]{x}`, `\mathbb{1}`
+  and `$...$` inside `\text{}` no longer print stray source, and `aligned` right-aligns its left column. Newly set:
+  `\lvert`/`\lVert`, `f'^2`, `\tag`, `\not`, `\boxed`, `\xrightarrow`, `\cfrac`, `dcases`, `multline`,
+  `eqnarray`, `array` rules, a wide `\widehat`/`\overline`/`\overrightarrow` and the common arrows and relations
+  that were missing.
 - A session on an Anthropic-compatible endpoint (DeepSeek and others) no longer fails with HTTP 400 on every
   request after the model runs several commands in one step. The results of parallel tool calls now go out in
   one message, and a session already stuck this way continues once you upgrade (#298).
