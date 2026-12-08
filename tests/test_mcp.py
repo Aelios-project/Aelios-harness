@@ -194,8 +194,8 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     first = srv.requests[0]["input"][0]["content"][0]["text"]
     assert "<mcp_servers>" in first and "\n- files\n" in first
     assert [t["name"] for t in srv.requests[0]["tools"]] == [
-        "bash", "job", "read_image", "edit", "grep", "list_entries", "recall", "get_entry", "search_chat",
-        "write_entry", "edit_entry", "edit_core"]
+        "bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search",
+        "list_entries", "recall", "get_entry", "search_chat", "write_entry", "edit_entry", "edit_core"]
         # native tools only, no MCP tool
     output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
     assert output.startswith("from the model | roots: -32601 | token: secret-1\n[exit 0")

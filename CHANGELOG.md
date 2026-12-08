@@ -13,6 +13,8 @@ All notable changes to Freehand are recorded here. The format follows
 - A native `grep` tool backed by the pinned `sift-light@1.1.2-2` stdio MCP server. It exposes only ordinary exact
   search with strict scope, never loading embeddings or semantic features. It requires Node.js 22.19+ and is
   disabled with `"grep": {"enabled": false}`.
+- `web_fetch` reads public URLs as bounded text. Web search uses the model provider's native search on supported
+  OpenAI Responses and Anthropic connections, with Tavily, Brave, Exa, Serper or SearXNG as configurable fallbacks.
 
 ### Fixed
 - Project memory now follows the folder a session runs in. Starting in a real folder creates or reuses its Project

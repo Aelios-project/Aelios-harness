@@ -62,6 +62,36 @@ request timeout.
 `PATH`. It uses ordinary exact search only; vector, concept, hybrid, semantic judge and media features are not
 enabled. Searches use strict scope and are bounded by `tool_output_max_chars`.
 
+### Web tools
+
+Coding sessions enable `web_fetch` and web search by default. Set `"web": false` to disable both tools, or use a
+`web` object to change individual settings.
+
+| Key in `web` | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Enable web tools for coding sessions |
+| `fetch_enabled`, `search_enabled` | `true` | Enable each tool separately |
+| `search_provider` | `"auto"` | Try the chat provider’s native search, then the saved ChatGPT sign-in, then a configured search API. Select `"chatgpt"`, `"tavily"`, `"brave"`, `"exa"`, `"serper"` or `"searxng"` to use one backend across chat connections. Use `"native"` for the chat provider’s native search only or `"off"` to disable search. |
+| `search_mode` | `"live"` | Use `"cached"` to request indexed results without live web access on OpenAI Responses and ChatGPT search |
+| `timeout_s` | `20` | Request timeout in seconds, 1–300 |
+| `max_bytes` | `2000000` | Maximum response bytes, including decoded body size, 1024–20000000 |
+| `max_chars` | `20000` | Maximum text characters in the fetched body or search results, 500–200000 |
+| `allow_private` | `false` | Allow `web_fetch` to read private and local addresses you intend to expose to the model |
+| `searxng_url` | `null` | Base URL of a SearXNG instance with JSON output enabled |
+| `api_key_envs` | See below | Override the environment variable name for a search API |
+
+With `allow_private` disabled, direct requests resolve and pin public IPs, and configured HTTP/HTTPS proxies handle
+hostname resolution while `web_fetch` rejects literal private addresses and `localhost`. Redirects are checked at each hop.
+
+Search settings in `~/.freehand/config.json` apply across model connections and take effect in open sessions as
+well. For example, set `"web": {"search_provider": "tavily"}` to use Tavily from every chat connection.
+
+When the chat connection lacks or rejects native search, `auto` tries the saved ChatGPT sign-in using a separate
+OpenAI request with the search query. It then tries the first configured search API if ChatGPT is unavailable or
+fails. The order is Tavily (`TAVILY_API_KEY`), Brave (`BRAVE_API_KEY`), Exa (`EXA_API_KEY`), Serper (`SERPER_API_KEY`),
+and SearXNG. Set the corresponding environment variable or use `freehand login --key-env NAME` to save a key.
+On SearXNG, a request for the past week uses the past-month filter, the closest available range.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

@@ -22,7 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, handoff, memory, providers
+from freehand.runtime import auth, handoff, memory, providers, web as web_tools
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 from freehand import projects as project_store
 
@@ -47,7 +47,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
-                 "next_question", "memory", "grep",
+                 "next_question", "memory", "grep", "web",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -601,6 +601,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     elif not isinstance(saved_grep, dict):
         saved_grep = {}
     config["grep"] = {**DEFAULT_CONFIG["grep"], **saved_grep}
+    web_tools.validate(config.get("web"))
+    config["web"] = web_tools.settings(config)
     config["project_id"] = record["slug"] if record else (requested if isinstance(requested, str) else None)
     if record:
         config["project_scope"] = project_store.scope_for(record["slug"])

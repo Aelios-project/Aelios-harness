@@ -119,7 +119,7 @@ def test_fake_provider_edit_call_changes_file_and_reports_result(tmp_path):
 
     assert target.read_text(encoding="utf-8") == "hello world\n"
     names = [spec["name"] for spec in srv.requests[0]["tools"]]
-    assert names == ["bash", "job", "read_image", "edit", "grep"]
+    assert names == ["bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search"]
     output = next(item for item in transcript(h) if item.get("type") == "function_call_output")
     assert "edit: " in output["output"] and "notes.txt:1" in output["output"]
     assert "replaced 1 line with 1 line" in output["output"]

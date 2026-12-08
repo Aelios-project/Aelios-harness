@@ -148,6 +148,17 @@ Coding sessions give the model two small native tools in addition to bash:
 
 `grep.package` and `grep.timeout_s` override the pinned package and the 120 second request timeout.
 
+## Web search and page reading
+
+Ask the model to look up something current or give it a URL to read. Freehand can use the chat provider’s built-in
+search, the saved ChatGPT sign-in, or Tavily, Brave, Exa, Serper and SearXNG. Sign in once with `freehand login` to
+make ChatGPT search available across model connections, or select a shared search provider in your global settings.
+The `web_search` tool returns URLs and any titles or excerpts supplied by the search backend.
+
+`web_fetch` reads a specific public HTTP or HTTPS URL from Freehand. It returns readable HTML or plain text with the
+source URL, and can return raw text for inputs such as JSON. It stops when a site requires interactive verification.
+Search provider selection, keys and fetch limits are configurable in [`web` settings](config.md#web-tools).
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` that opens with its name and description (the

@@ -230,7 +230,7 @@ def test_fake_provider_grep_call_returns_sift_text(tmp_path):
         srv.close()
 
     assert [spec["name"] for spec in srv.requests[0]["tools"]] == [
-        "bash", "job", "read_image", "edit", "grep"]
+        "bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search"]
     output = next(item for item in transcript(h) if item.get("type") == "function_call_output")
     assert output["output"] == "src/a.py:1: needle"
     tool, request = only_request()

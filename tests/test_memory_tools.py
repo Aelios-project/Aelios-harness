@@ -151,7 +151,8 @@ def test_global_scope_fallback_and_tools_are_absent_when_memory_is_disabled(tmp_
     plain = Agent(h2)
     plain.load_config()
     assert plain.memory_store() is None
-    assert [spec["name"] for spec in plain.tools] == ["bash", "job", "read_image", "edit", "grep"]
+    assert [spec["name"] for spec in plain.tools] == [
+        "bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search"]
 
 
 def make_scoped_agent(tmp_path, monkeypatch, scope="project:demo"):
