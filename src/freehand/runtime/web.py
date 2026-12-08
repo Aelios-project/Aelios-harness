@@ -81,8 +81,16 @@ def search_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     if global_web is False:
         opts["enabled"] = False
     elif isinstance(global_web, dict):
-        shared = {k: v for k, v in global_web.items() if k not in ("fetch_enabled", "allow_private", "api_key_envs")}
+        shared = {k: v for k, v in global_web.items() if k not in (
+            "enabled", "search_enabled", "search_provider", "fetch_enabled", "allow_private", "api_key_envs",
+        )}
         opts.update(shared)
+        if "search_provider" in global_web and opts["search_provider"] != "off":
+            opts["search_provider"] = global_web["search_provider"]
+        if global_web.get("enabled") is False:
+            opts["enabled"] = False
+        if global_web.get("search_enabled") is False:
+            opts["search_enabled"] = False
         opts["api_key_envs"].update(global_web.get("api_key_envs", {}))
     return opts
 
@@ -550,13 +558,25 @@ def _chatgpt_search(opts: dict[str, Any], query: str, limit: int, domains: list[
             OSError, ValueError, http.client.HTTPException, zlib.error) as exc:
         raise WebError(f"ChatGPT search request failed ({type(exc).__name__})") from None
 
-    output = result.get("output") or []
+    output = [item for item in result.get("output") or [] if isinstance(item, dict)]
     searches = [item for item in output if item.get("type") == "web_search_call"]
     if not searches:
         raise WebError("ChatGPT completed the request without running web search")
-    citations = [a for item in output if item.get("type") == "message" for part in item.get("content") or []
-                 for a in part.get("annotations") or [] if a.get("type") == "url_citation"]
-    sources = [source for item in searches for source in (item.get("action") or {}).get("sources") or []]
+    completed_searches = [item for item in searches if item.get("status") in (None, "completed")]
+    if not completed_searches:
+        raise WebError("ChatGPT web search failed")
+    citations = [
+        annotation
+        for item in output if item.get("type") == "message"
+        for part in item.get("content") or [] if isinstance(part, dict)
+        for annotation in part.get("annotations") or []
+        if isinstance(annotation, dict) and annotation.get("type") == "url_citation"
+    ]
+    sources = []
+    for item in completed_searches:
+        action = item.get("action")
+        if isinstance(action, dict):
+            sources.extend(action.get("sources") or [])
     return citations + sources
 
 

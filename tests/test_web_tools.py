@@ -398,6 +398,22 @@ def test_explicit_shared_backend_takes_effect_in_an_open_native_session(tmp_path
     assert agent._web_fetch_enabled()
 
 
+@pytest.mark.parametrize("session_web, setting, expected", [
+    (False, "enabled", False),
+    ({"search_enabled": False}, "search_enabled", False),
+    ({"search_provider": "off"}, "search_provider", "off"),
+])
+def test_global_search_settings_respect_a_disabled_session(tmp_path, monkeypatch, session_web, setting, expected):
+    agent = make_agent(tmp_path, web=session_web)
+    session.save_setting("web", {"enabled": True, "search_enabled": True, "search_provider": "chatgpt"})
+    monkeypatch.setattr(web, "_chatgpt_search", lambda *_: pytest.fail("disabled search made a request"))
+
+    assert web.search_settings(agent.cfg)[setting] == expected
+    assert agent._native_web_search_spec() is None
+    assert all(tool.get("name") != "web_search" for tool in agent.tools)
+    assert agent.tool_web_search({"query": "docs"}) == "web_search: disabled in web settings"
+
+
 def test_auto_search_uses_configured_api_if_chatgpt_fails(monkeypatch):
     monkeypatch.setattr(web.auth, "Store", lambda: SimpleNamespace(has_login=lambda: True))
     monkeypatch.setattr(web, "_api_key", lambda env: "brave-test-key" if env == "BRAVE_API_KEY" else None)
@@ -410,6 +426,30 @@ def test_auto_search_uses_configured_api_if_chatgpt_fails(monkeypatch):
     assert "provider=brave" in web.search({"query": "docs"}, {})
     assert web.search({"query": "docs"}, {"web": {"search_provider": "chatgpt"}}) == (
         "web_search: ChatGPT search returned HTTP 429")
+
+
+@pytest.mark.parametrize("status", ["failed", "incomplete", "in_progress"])
+def test_chatgpt_search_call_failure_uses_api_only_in_auto(monkeypatch, status):
+    events = [
+        {"type": "response.output_item.done", "item": {"type": "web_search_call", "status": status}},
+        {"type": "response.completed", "response": {"status": "completed"}},
+    ]
+    stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+    store = SimpleNamespace(has_login=lambda: True, access_token=lambda **_: "subscription-test-token")
+    monkeypatch.setattr(web.auth, "Store", lambda: store)
+
+    def open_search(request, *, timeout):
+        assert request.full_url == "https://api.openai.com/v1/responses"
+        return Page(stream)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_search))
+    monkeypatch.setattr(web, "_api_key", lambda env: "brave-test-key" if env == "BRAVE_API_KEY" else None)
+    monkeypatch.setattr(web, "_search_json", lambda *_a, **_kw: {"web": {"results": [{"url": "https://docs.example/"}]}})
+
+    result = web.search({"query": "docs"}, {})
+    assert "provider=brave" in result and "https://docs.example/" in result
+    assert web.search({"query": "docs"}, {"web": {"search_provider": "chatgpt"}}) == (
+        "web_search: ChatGPT web search failed")
 
 
 def test_search_never_forwards_credentials_to_redirect(loopback):
