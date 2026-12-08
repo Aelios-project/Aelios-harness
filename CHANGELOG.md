@@ -20,6 +20,8 @@ All notable changes to Freehand are recorded here. The format follows
   stream use a short-lived, read-only ticket instead.
 
 ### Fixed
+- In the desktop app, a session with MCP servers is told a command that reaches them. The command it was given
+  ended in `-m freehand`, which the app's own program refuses (#315).
 - `freehand models`, `freehand models --sync` and signing in work behind gateways that refuse urllib's default
   `User-Agent` (#364): those requests, and the reasoning check of `freehand check`, now identify themselves as
   Freehand the way model requests already did. Before, the model list could fail with HTTP 403 (Cloudflare error

@@ -111,6 +111,18 @@ def test_the_bundled_cli_runs_acp_session_mcp_servers(frozen_cli, tmp_path):
         broker.close()
 
 
+def test_the_bundled_cli_tells_the_model_a_command_that_reaches_its_mcp_servers(frozen_cli, tmp_path, capsys):
+    import subprocess
+    assert cli.main(["mcp", "add", "fake", "--", frozen_cli, str(tmp_path / "server.py")]) == 0
+    capsys.readouterr()
+    command = session.own_command() + " mcp"
+    assert f"`{command} call <server> <tool> '<JSON arguments>'`" in session.context_block(tmp_path)
+    # as the model would from bash: the binary is Freehand itself, and it refuses the `-m freehand` of a Python
+    done = subprocess.run(command + """ call fake echo '{"text": "hi"}' --timeout 10""", shell=True, cwd=tmp_path,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout.startswith("hi | "), done.stderr
+
+
 def test_update_uses_the_installer(tmp_path):
     pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
     pkg.parent.mkdir(parents=True)
