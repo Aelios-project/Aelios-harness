@@ -15,6 +15,11 @@ All notable changes to Freehand are recorded here. The format follows
 - The Linux desktop app (AppImage) finds the system CA file on distributions that keep it outside `/usr/lib/ssl`,
   such as Arch-based Omarchy, so ChatGPT sign-in no longer fails with `CERTIFICATE_VERIFY_FAILED`. Certificate
   checks stay on, and `SSL_CERT_FILE` or `SSL_CERT_DIR` still take precedence (#277).
+- `freehand login copilot`, `/login` and the browser's GitHub Copilot sign-in could never finish: GitHub accepted the
+  device code and Freehand then reported a keychain problem. Freehand runs the Copilot runtime with its system
+  keychain turned off, so sign-in now asks first whether the GitHub sign-in may be kept in a file under
+  `$FREEHAND_HOME/copilot-sdk` (`--allow-plaintext` answers in advance), and the documentation no longer says the
+  keychain is used. A device code that expires before it is authorized is now reported as such (#344).
 
 ## [0.1.3] - 2026-12-06
 

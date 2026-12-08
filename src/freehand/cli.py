@@ -220,6 +220,20 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
 
 def login_copilot(args: argparse.Namespace) -> int:
     from freehand.runtime import copilot
+    if not getattr(args, "allow_plaintext", False):
+        # Asked before the device code, so that an authorization on GitHub is never thrown away by a later "no".
+        print(copilot.storage_notice())
+        if not sys.stdin.isatty():
+            print("Copilot sign-in needs your agreement to that: pass --allow-plaintext, or use a supported "
+                  "environment token; see docs/copilot.md.", file=sys.stderr)
+            return 1
+        try:
+            agreed = input("Keep the sign-in in that file? [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError:
+            agreed = False
+        if not agreed:
+            print("Nothing was saved.")
+            return 1
 
     def notify(message: dict) -> None:
         data = message.get("login")
@@ -230,7 +244,7 @@ def login_copilot(args: argparse.Namespace) -> int:
                 webbrowser.open(data["url"])
     try:
         print("Starting the official Copilot runtime (first use may download it).", flush=True)
-        result = copilot.invoke("login", notify=notify, timeout=600)
+        result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
         if not result.get("authenticated"):
             print("GitHub Copilot sign-in was not completed.", file=sys.stderr)
             return 1
@@ -1215,6 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
+    p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
+                   "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])

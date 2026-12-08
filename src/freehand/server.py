@@ -570,10 +570,15 @@ class Hub:
         else:
             raise ApiError(400, "There is no such credential.")
 
-    def sign_in_copilot(self) -> dict[str, Any]:
+    def sign_in_copilot(self, allow_plaintext: bool = False) -> dict[str, Any]:
         from freehand.runtime import copilot
         if not copilot.available():
             raise ApiError(400, copilot.INSTALL)
+        if not allow_plaintext:
+            # Nothing is started: the page asks first, so that no device code is issued for a sign-in that the
+            # runtime, its keychain turned off, could then only keep in a file the person never agreed to.
+            return {"service": "copilot", "consent": str(copilot.storage()), "url": None, "code": None,
+                    "error": None, "done": False}
         state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "copilot"}
         ready = threading.Event()
 
@@ -584,7 +589,7 @@ class Hub:
 
         def run() -> None:
             try:
-                result = copilot.invoke("login", notify=notify, timeout=600)
+                result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
                 if not result.get("authenticated"):
                     raise copilot.CopilotError("GitHub Copilot sign-in was not completed.")
                 state["done"] = True
@@ -1109,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
             if data.get("service") == "copilot":
-                return {"signin": hub.sign_in_copilot()}
+                return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
                          make_default=bool(data.get("default")))
             return hub.settings(hub.location(data))
