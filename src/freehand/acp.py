@@ -364,7 +364,10 @@ class Server:
 
 
 class Stdio:
-    """Bounded output, so a client that stops reading cannot block cancellation or exhaust memory."""
+    """Bounded output: memory stays bounded however slowly the client reads, and a client that stops reading holds up a
+    sender (and with it a cancellation) for at most STALL_S, after which it counts as gone."""
+    STALL_S = 5                      # how long the client may leave one message unread before it counts as gone
+
     def __init__(self):
         self.queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         self.stopped = threading.Event()
@@ -375,10 +378,13 @@ class Stdio:
     def send(self, msg: dict[str, Any]) -> None:
         if self.stopped.is_set():
             return
-        try:
-            self.queue.put_nowait((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
-        except queue.Full:
-            self.stopped.set()
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        # A burst, such as the replay of a long session on session/load, outruns the writer even while the client
+        # reads: wait for room. write() decides when the client has stopped reading, and sets stopped then.
+        while not self.stopped.is_set():
+            with contextlib.suppress(queue.Full):
+                self.queue.put(data, timeout=.1)
+                return
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
@@ -391,7 +397,7 @@ class Stdio:
                     if self.done.is_set():
                         return
                     continue
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + self.STALL_S
                 while data and not self.stopped.is_set():
                     if time.monotonic() > deadline:
                         self.stopped.set()
@@ -402,7 +408,9 @@ class Stdio:
                         except BlockingIOError:
                             continue
         except OSError:
-            self.stopped.set()
+            pass
+        finally:
+            self.stopped.set()                 # however the writer ends, no sender is left waiting for room
 
 
 def run(overrides: dict[str, Any] | None = None) -> int:

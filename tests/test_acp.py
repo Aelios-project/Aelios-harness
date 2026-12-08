@@ -262,6 +262,25 @@ def test_load_refreshes_only_session_mcp_names(peers, tmp_path):
         srv.close()
 
 
+def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(tmp_path)
+    peer.close()
+    turns = 150                      # 300 replayed messages, more than the 128 the output queue holds at once
+    with open(session.sessions_dir() / sid / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
+        for n in range(turns):
+            f.write(json.dumps({"kind": "user", "text": f"question {n}"}) + "\n")
+            f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
+    resumed = peers()
+    resumed.initialize()
+    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
+    answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
+    assert asked == [f"question {n}" for n in range(turns)]
+    assert answered == [f"answer {n}" for n in range(turns)]
+
+
 def test_prompt_rejects_bad_content_and_load_rejects_traversal(peers, tmp_path):
     peer = peers()
     peer.initialize()
@@ -427,6 +446,26 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+
+
+def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(monkeypatch):
+    from freehand import acp
+    read_end, write_end = os.pipe()                    # a client that never reads: the pipe fills, then nothing moves
+    monkeypatch.setattr(sys, "stdout", os.fdopen(write_end, "w"))
+    monkeypatch.setattr(acp.Stdio, "STALL_S", .3)
+    wire = acp.Stdio()
+    # far more than the pipe and the queue hold; in a thread, so that a sender left waiting fails the test, not hangs it
+    sender = threading.Thread(target=lambda: [wire.send({"n": n, "text": "x" * 1000}) for n in range(1000)],
+                              daemon=True)
+    try:
+        sender.start()
+        sender.join(3)
+        assert not sender.is_alive() and wire.stopped.is_set()
+    finally:
+        wire.done.set()
+        wire.thread.join(2)
+        os.close(read_end)
+        sys.stdout.close()
 
 
 @pytest.mark.parametrize("event", ["retry", "transport_fallback"])
