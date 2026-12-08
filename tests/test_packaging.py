@@ -4,14 +4,16 @@ from __future__ import annotations
 import json
 import os
 import runpy
+import shlex
 import sys
 from pathlib import Path
 
 import pytest
 
 import freehand
-from freehand import cli
+from freehand import acp_mcp, cli, mcp, session
 from freehand.runtime import agent
+from test_mcp import STDIO_SERVER
 
 
 def test_runtime_and_desktop_versions_match_the_package():
@@ -64,6 +66,49 @@ def test_desktop_cli_ca_bundle(monkeypatch, platform, present, defaults_exist, o
     with pytest.raises(SystemExit) as exit_info:
         runpy.run_path(str(entry), run_name="__main__")
     assert exit_info.value.code == 0
+
+
+@pytest.fixture
+def frozen_cli(tmp_path, monkeypatch):
+    """Stand in for the desktop app's bundled CLI: sys.frozen set and sys.executable an executable that takes
+    Freehand's arguments through desktop/bundle_entry.py, as the PyInstaller binary does. Returns this Python, for the
+    MCP servers themselves."""
+    if os.name != "posix":
+        pytest.skip("POSIX launcher")
+    entry = Path(__file__).resolve().parents[1] / "desktop" / "bundle_entry.py"
+    launcher = tmp_path / "freehand-bundle"
+    launcher.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} \"$@\"\n")
+    launcher.chmod(0o755)
+    python = sys.executable
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(launcher))
+    (tmp_path / "server.py").write_text(STDIO_SERVER)
+    return python
+
+
+def test_the_bundled_cli_starts_a_persistent_mcp_server(frozen_cli, tmp_path, capsys):
+    assert cli.main(["mcp", "add", "fake", "--persistent", "--", frozen_cli, str(tmp_path / "server.py")]) == 0
+    capsys.readouterr()
+    sock = mcp._socket_path("fake", session.load_settings()["mcp_servers"]["fake"])
+    try:
+        assert cli.main(["mcp", "call", "fake", "echo", '{"text": "hi"}', "--timeout", "10"]) == 0
+        assert capsys.readouterr().out.startswith("hi | ")
+    finally:
+        if sock.exists():
+            try:
+                mcp._sock_call(sock, {"op": "stop"}, timeout=2.0)
+            except Exception:
+                pass
+
+
+def test_the_bundled_cli_runs_acp_session_mcp_servers(frozen_cli, tmp_path):
+    spec = {"name": "host", "command": frozen_cli, "args": [str(tmp_path / "server.py")], "env": []}
+    broker = acp_mcp.Broker(tmp_path, acp_mcp.validate([spec], tmp_path))
+    try:
+        client = mcp.open_client("host", acp_mcp.servers(session.load_settings(), tmp_path)["host"], 10)
+        assert [tool["name"] for tool in client.tools()] == ["echo", "fail"]
+    finally:
+        broker.close()
 
 
 def test_update_uses_the_installer(tmp_path):
