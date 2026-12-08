@@ -45,7 +45,8 @@ def test_new_sessions_enable_coding_tools_while_runtime_only_keeps_bash():
 
 def test_timeout_keeps_command_running_and_records_final_exit_and_full_log(tmp_path):
     _, agent = make_agent(tmp_path)
-    assert [spec["name"] for spec in agent.tools] == ["bash", "job", "read_image", "edit", "grep"]
+    assert [spec["name"] for spec in agent.tools] == [
+        "bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search"]
     started = time.monotonic()
     result = agent.tool_bash(
         {"command": "printf 'first-%s\\n' line; sleep 2; printf 'second-%s\\n' line; exit 7", "timeout_s": 1}, 1)

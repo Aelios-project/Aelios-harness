@@ -62,6 +62,34 @@ request timeout.
 `PATH`. It uses ordinary exact search only; vector, concept, hybrid, semantic judge and media features are not
 enabled. Searches use strict scope and are bounded by `tool_output_max_chars`.
 
+### Web tools
+
+Coding sessions enable `web_fetch` and web search by default. Set `"web": false` to disable both tools, or use a
+`web` object to change individual settings.
+
+| Key in `web` | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Enable web tools for coding sessions |
+| `fetch_enabled`, `search_enabled` | `true` | Enable each tool separately |
+| `search_provider` | `"auto"` | Try provider-native search first, then use a configured search API when the route lacks native search. Use `"native"` for native search only, `"off"` to disable search, or select `"tavily"`, `"brave"`, `"exa"`, `"serper"` or `"searxng"` directly. |
+| `search_mode` | `"live"` | Use `"cached"` to request indexed results without live web access on native OpenAI Responses search |
+| `timeout_s` | `20` | Request timeout in seconds, 1–300 |
+| `max_bytes` | `2000000` | Maximum response bytes, including decoded body size, 1024–20000000 |
+| `max_chars` | `20000` | Maximum text characters in the fetched body or search results, 500–200000 |
+| `allow_private` | `false` | Allow `web_fetch` to read private and local addresses you intend to expose to the model |
+| `searxng_url` | `null` | Base URL of a SearXNG instance with JSON output enabled |
+| `api_key_envs` | See below | Override the environment variable name for a search API |
+
+With `allow_private` disabled, direct requests resolve and pin public IPs, and configured HTTP/HTTPS proxies handle
+hostname resolution while `web_fetch` rejects literal private addresses and `localhost`. Redirects are checked at each hop.
+
+`auto` uses the official OpenAI Responses route, including ChatGPT sign-in where supported, and the official Anthropic
+Messages route. If the model route lacks native search or rejects the capability, `auto` selects the first configured
+API from Tavily (`TAVILY_API_KEY`), Brave (`BRAVE_API_KEY`), Exa (`EXA_API_KEY`), Serper (`SERPER_API_KEY`) and SearXNG,
+in that order.
+Set the corresponding environment variable or use `freehand login --key-env NAME` to save a key. On SearXNG, a request
+for the past week uses the past-month filter, the closest available range that includes the requested week.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

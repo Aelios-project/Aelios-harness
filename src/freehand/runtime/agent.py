@@ -66,6 +66,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import memory as _memory
     from . import edit as _edit
     from . import grep as _grep
+    from . import web as _web
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -81,6 +82,7 @@ except ImportError:                    # run as a script (container mode): its o
     import memory as _memory  # noqa: E402
     import edit as _edit  # noqa: E402
     import grep as _grep  # noqa: E402
+    import web as _web  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -233,6 +235,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "workdir": "/app",
     "bash_timeout_s": 120,
     "grep": dict(_grep.DEFAULTS),
+    "web": dict(_web.DEFAULTS),
     "harness_tools": False,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 20000000,
@@ -273,6 +276,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                            "runtime-only sessions (bash may pass timeout_s per call)",
         "grep": "native grep settings: enabled, package (the pinned sift-light MCP package) and timeout_s; "
                 "enabled false removes the grep tool",
+        "web": "page retrieval and search settings. Auto uses provider-native search when available, "
+               "with a configured search API as fallback. False disables both tools.",
         "harness_tools": "whether native coding tools such as job and read_image are available; "
                           "session.new_config enables these",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
@@ -301,9 +306,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", harness_tools: bool = False,
-               memory_tools: bool = False, grep_tool: bool = False) -> list[dict[str, Any]]:
-    """Model tools. Runtime-only sessions keep one bash; coding sessions add job/read_image/edit/grep and memory."""
+def tool_specs(user: str = "root", harness_tools: bool = False, memory_tools: bool = False,
+               grep_tool: bool = False, web_fetch_tool: bool = False,
+               web_search_tool: bool = False) -> list[dict[str, Any]]:
+    """Model tools for runtime-only sessions and full coding sessions."""
     specs = _tool_specs(user, harness_tools=harness_tools)
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
@@ -424,6 +430,44 @@ def tool_specs(user: str = "root", harness_tools: bool = False,
                     "additionalProperties": False,
                 },
             })
+        if web_fetch_tool:
+            specs.append({
+                "type": "function",
+                "name": "web_fetch",
+                "description": ("Read a public HTTP or HTTPS URL as bounded text with its source URL. "
+                                "Use it for a specific page, document link or text API response. Cite the source."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "HTTP or HTTPS URL"},
+                        "max_chars": {"type": "integer", "minimum": 500, "maximum": 100_000,
+                                      "description": "optional maximum body characters, within the configured limit"},
+                        "mode": {"type": "string", "enum": ["text", "raw"],
+                                 "description": "text extracts readable HTML, raw returns the original text"},
+                    },
+                    "required": ["url"],
+                    "additionalProperties": False,
+                },
+            })
+        if web_search_tool:
+            specs.append({
+                "type": "function",
+                "name": "web_search",
+                "description": ("Search the public web through the configured search API. Returns titles, URLs and "
+                                "snippets. Use web_fetch to verify the contents of a result before citing it."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "public search terms"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "domains": {"type": "array", "items": {"type": "string"}, "maxItems": 10,
+                                    "description": "optional allowed hostnames, including their subdomains"},
+                        "recency": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            })
         if memory_tools:
             specs.extend(_memory.tool_specs())
     return specs
@@ -511,6 +555,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
                  "edit": ("path", "old_string", "new_string"), "grep": ("pattern",),
+                 "web_fetch": ("url",), "web_search": ("query",),
                  "recall": ("query",), "get_entry": ("id",), "search_chat": ("query",),
                  "edit_entry": ("id",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
@@ -562,6 +607,12 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
             if value is not None and (isinstance(value, bool) or not isinstance(value, int)
                                       or not low <= value <= high):
                 return f"grep: {key} must be an integer from {low} to {high}; nothing was run"
+    if name in ("web_fetch", "web_search"):
+        try:
+            check = _web.fetch_arguments if name == "web_fetch" else _web.search_arguments
+            check(args)
+        except _web.WebError as exc:
+            return f"{name}: {exc}"
     if name == "job":
         action = args.get("action")
         if action not in ("list", "read", "stop"):
@@ -986,11 +1037,47 @@ class Agent:
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
+        self._native_web_search_off: set[tuple[str, ...]] = set()
 
     @property
     def tools(self) -> list[dict[str, Any]]:
         return tool_specs(self.user, harness_tools=bool(self.cfg.get("harness_tools")),
-                          memory_tools=self._memory_enabled(), grep_tool=self._grep_enabled())
+                          memory_tools=self._memory_enabled(), grep_tool=self._grep_enabled(),
+                          web_fetch_tool=self._web_fetch_enabled(), web_search_tool=self._client_web_search_enabled())
+
+    def _web_fetch_enabled(self) -> bool:
+        opts = _web.settings(self.cfg)
+        return bool(self.cfg.get("harness_tools") and opts["enabled"] and opts["fetch_enabled"])
+
+    def _web_search_route(self) -> tuple[str, ...]:
+        keys = ("provider", "api_base", "model", "auth", "connection_id")
+        return (*[str(self.cfg.get(key) or "") for key in keys], _web.settings(self.cfg)["search_mode"])
+
+    def _native_web_search_spec(self, provider_name: str | None = None) -> dict[str, Any] | None:
+        if self._compacting or self._sidechain_active or self._summary_request is not None:
+            return None
+        if not self.cfg.get("harness_tools"):
+            return None
+        if provider_name is not None and provider_name != (self.cfg.get("provider") or _providers.RESPONSES):
+            return None
+        if (_web.settings(self.cfg)["search_provider"] == "auto"
+                and self._web_search_route() in self._native_web_search_off):
+            return None
+        return _web.native_search_tool(self.cfg)
+
+    def _client_web_search_enabled(self) -> bool:
+        opts = _web.settings(self.cfg)
+        return bool(self.cfg.get("harness_tools") and opts["enabled"] and opts["search_enabled"]
+                    and opts["search_provider"] not in ("off", "native") and self._native_web_search_spec() is None)
+
+    def _fallback_web_search(self, code: str | None, body: str) -> bool:
+        if (_web.settings(self.cfg)["search_provider"] != "auto" or self._native_web_search_spec() is None
+                or not _web.is_native_search_rejection(code, body)):
+            return False
+        self._native_web_search_off.add(self._web_search_route())
+        self.log("web search: this model route does not support native search, switching to the search API tool")
+        self.journal("web_search_fallback", provider=self.cfg.get("provider"), code=code)
+        return True
 
     # ---- native Aelios Lite memory ------------------------------------------------------------------------------ #
     def _memory_options(self) -> dict[str, Any]:
@@ -1532,6 +1619,7 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             _handoff.validate(data.get("handoff"))
             _memory.validate(data.get("memory"))
+            _web.validate(data.get("web"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
@@ -1917,6 +2005,8 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
+                if exc.status in (400, 422) and self._fallback_web_search(last.code, exc.body):
+                    continue
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1932,6 +2022,8 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
+                if self._fallback_web_search(exc.code, exc.body):
+                    continue
                 if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
@@ -2409,6 +2501,12 @@ class Agent:
         """The native grep tool's thin entry point; sift-light MCP lifecycle and mapping live in grep.py."""
         return _grep.search(args, self.cfg, self.cfg.get("workdir") or ".")
 
+    def tool_web_fetch(self, args: dict[str, Any]) -> str:
+        return _web.fetch(args, self.cfg)
+
+    def tool_web_search(self, args: dict[str, Any]) -> str:
+        return _web.search(args, self.cfg)
+
     # ---- tools --------------------------------------------------------------------------------------------------- #
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
@@ -2823,6 +2921,8 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
+        pause_continuations = 0
+        resuming_pause = False
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
         handoff_first = True
@@ -2844,34 +2944,38 @@ class Agent:
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
             self._check_cancel()
-            self.load_transcript_if_edited()
-            self.flush_notes()
-            for text, images in self.take_pending():
-                images = self._prepare_user_images(list(images))
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
-                if self._memory_enabled():
-                    self._capture_memory_message("user", text)
+            # The paused assistant blocks must remain the final message until the server resumes.
+            if not resuming_pause:
+                self.load_transcript_if_edited()
+                self.flush_notes()
+                for text, images in self.take_pending():
+                    images = self._prepare_user_images(list(images))
+                    self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+                    self.journal("user", text=text, queued=True, images=len(images))
+                    self.observe("delivered", text=text, images=images)
+                    if self._memory_enabled():
+                        self._capture_memory_message("user", text)
             m["turn"] += 1
             handoff_enabled = _handoff.settings(self.cfg)["enabled"]
-            if not overflow_compacted:
-                if handoff_enabled:
-                    if handoff_first:
-                        self._handoff(manual=False, reason="threshold")
-                else:
-                    self.compact_context()
-            handoff_first = False
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
-            if progress is not None:
-                note = progress.note()
-                if note:
-                    self.append_note(note)
-                    self.journal("progress_reminder", count=progress.sent)
-                    self.save_transcript()
-            if self._memory_enabled():
-                self._refresh_memory_context()
+            if not resuming_pause:
+                if not overflow_compacted:
+                    if handoff_enabled:
+                        if handoff_first:
+                            self._handoff(manual=False, reason="threshold")
+                    else:
+                        self.compact_context()
+                handoff_first = False
+                if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
+                    return terminal("stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached")
+                if progress is not None:
+                    note = progress.note()
+                    if note:
+                        self.append_note(note)
+                        self.journal("progress_reminder", count=progress.sent)
+                        self.save_transcript()
+                if self._memory_enabled():
+                    self._refresh_memory_context()
+            resuming_pause = False
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
@@ -2954,7 +3058,10 @@ class Agent:
                 self.save_meta()
                 return terminal("stopped_refusal", refused)
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
+            paused = resp.get("stop_reason") == "pause_turn" and not calls
+            if not paused:
+                pause_continuations = 0
+            if not paused and not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
@@ -2972,6 +3079,29 @@ class Agent:
                 self._sleep(RETRY_DELAY_S)
                 continue
             empty_replies = 0
+            if paused:
+                pause_continuations += 1
+                self.items.extend(new_items)
+                display_reply = _media.without_pic_summaries(reply)
+                if reply:
+                    self.journal("assistant", text=display_reply)
+                if resp.get("input_transformations"):
+                    self.journal("input_transformations", entries=resp["input_transformations"])
+                if pause_continuations <= 6:
+                    self.save_transcript()
+                    self.save_meta()
+                    self.log(f"Anthropic paused its server tools; continuing ({pause_continuations}/6)")
+                    resuming_pause = True
+                    continue
+                self.notes.append("[harness] Anthropic server tool loop exceeded maximum pause_turn continuations")
+                self.flush_notes()
+                if display_reply.strip():
+                    self._fold_current_turn(reply)
+                self.save_transcript()
+                self.save_meta()
+                if display_reply.strip():
+                    return terminal("replied" if interactive else "done", display_reply)
+                return terminal("error", "Anthropic pause_turn continuation limit reached")
             if progress is not None:
                 progress.observe(_media.without_pic_summaries(reply))
             self.items.extend(new_items)
@@ -3011,6 +3141,10 @@ class Agent:
                             result = self.tool_edit(args)
                         elif name == "grep" and self.cfg.get("harness_tools") and self._grep_enabled():
                             result = self.tool_grep(args)
+                        elif name == "web_fetch" and self._web_fetch_enabled():
+                            result = self.tool_web_fetch(args)
+                        elif name == "web_search" and self._client_web_search_enabled():
+                            result = self.tool_web_search(args)
                         elif name in _memory.TOOL_NAMES and self.cfg.get("harness_tools") and self._memory_enabled():
                             result = self.tool_memory(name, args)
                         else:

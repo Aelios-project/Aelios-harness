@@ -148,6 +148,17 @@ Coding sessions give the model two small native tools in addition to bash:
 
 `grep.package` and `grep.timeout_s` override the pinned package and the 120 second request timeout.
 
+## Web search and page reading
+
+Ask the model to look up something current or give it a URL to read. On supported OpenAI Responses connections,
+including ChatGPT sign-in, and official Anthropic connections, Freehand offers the provider's built-in search. When
+native search is unavailable, the model can call `web_search` with a configured Tavily, Brave, Exa, Serper or SearXNG
+connection. It returns titles, URLs and short excerpts.
+
+`web_fetch` reads a specific public HTTP or HTTPS URL from Freehand. It returns readable HTML or plain text with the
+source URL, and can return raw text for inputs such as JSON. It stops when a site requires interactive verification.
+Search provider selection, keys and fetch limits are configurable in [`web` settings](config.md#web-tools).
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` that opens with its name and description (the

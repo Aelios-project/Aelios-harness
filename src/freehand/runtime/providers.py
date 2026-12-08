@@ -229,6 +229,14 @@ def _text(parts: Any) -> str:
     return "".join(p.get("text", "") for p in parts or [] if isinstance(p, dict) and p.get("type") in ("text", "output_text"))
 
 
+def _native_web_search(agent: Any, provider_name: str) -> dict[str, Any] | None:
+    # Summary and sidechain requests delegate unknown methods to their parent agent.
+    if getattr(agent, "agent", None) is not None or getattr(agent, "purpose", None) is not None:
+        return None
+    spec = getattr(agent, "_native_web_search_spec", None)
+    return spec(provider_name) if callable(spec) else None
+
+
 IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]"
 
 
@@ -339,18 +347,21 @@ class Responses:
 
     @staticmethod
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content,
-        so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript."""
-        return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
-                                           and not it.get("encrypted_content"))]
+        """With store=false, reasoning needs encrypted content and server search call IDs cannot be replayed.
+        Both stay in the local transcript, and assistant messages retain their URL annotations."""
+        return [it for it in items if not isinstance(it, dict) or (
+            it.get("type") != "web_search_call" and (it.get("type") != "reasoning" or it.get("encrypted_content")))]
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
+        tools = list(agent.tools)
+        if native := _native_web_search(agent, self.name):
+            tools.append(native)
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
@@ -1147,6 +1158,7 @@ class Chat:
 # safety classifier stops ends the turn (agent.handle_refusal); it is never retried on another model.
 MAX_TOKENS = 128000                    # max_output_tokens null = the model's maximum
 CACHE_BREAKPOINTS = 4                  # the API's limit per request, the top-level automatic breakpoint included
+_ANTHROPIC_SERVER_BLOCKS = ("server_tool_use", "web_search_tool_result", "web_search_result")
 # Models that take mid-conversation system messages; the others get harness notes as user text.
 SYSTEM_MESSAGES = ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5-5", "claude-haiku-5-5",
                    "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos")
@@ -1361,14 +1373,14 @@ class Anthropic:
         return removed
 
     @staticmethod
-    def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """What of the transcript can go out; the transcript itself keeps everything. The API rejects a thinking block
-        without its signature (a reply cut off mid-thinking), redacted thinking without data and an empty text block,
-        and a message left with no content; any of them would fail every later request of the session."""
+    def sendable(items: list[dict[str, Any]], keep_server_tools: bool = True) -> list[dict[str, Any]]:
+        """Filter incomplete blocks and blocks that require native search from the wire copy of the transcript."""
         def ok(b: Any) -> bool:
             if not isinstance(b, dict):
                 return True
             kind = b.get("type")
+            if not keep_server_tools and kind in _ANTHROPIC_SERVER_BLOCKS:
+                return False
             if kind == "thinking":
                 return bool(b.get("signature"))
             if kind == "redacted_thinking":
@@ -1383,7 +1395,12 @@ class Anthropic:
                 kept = [b for b in c if ok(b)]
                 if not kept:
                     continue
-                m = m if len(kept) == len(c) else {**m, "content": kept}
+                if not keep_server_tools:
+                    kept = [{k: v for k, v in b.items() if k != "citations"}
+                            if isinstance(b, dict) and b.get("type") == "text" and "citations" in b else b
+                            for b in kept]
+                if kept != c:
+                    m = {**m, "content": kept}
             elif not c:
                 continue
             out.append(m)
@@ -1456,7 +1473,12 @@ class Anthropic:
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        messages = self.materialize_images(self.sendable(agent.items), cfg.get("workdir") or "/app")
+        native = _native_web_search(agent, self.name)
+        messages = self.sendable(agent.items, keep_server_tools=native is not None)
+        messages = self.materialize_images(messages, cfg.get("workdir") or "/app")
+        tools = self.tools(agent.tools)
+        if native is not None:
+            tools.append(native)
         system = takes_system(model)
         # A system message must precede an assistant message or end the list. One that does not (the person's next
         # message, or an item the model appended to its transcript, follows it), and every one on a model that takes
@@ -1466,7 +1488,7 @@ class Anthropic:
             for i, m in enumerate(messages)]
         params: dict[str, Any] = {
             "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
-            "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
+            "tools": tools, "cache_control": {"type": "ephemeral"},
         }
         effort = str(cfg.get("reasoning_effort") or "medium")
         if not old and effort in ("none", "off"):    # Claude has no "none" effort: thinking is turned off instead
@@ -1538,11 +1560,11 @@ class Anthropic:
         u = data.get("usage") or {}
         read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
         stop = data.get("stop_reason")
+        incomplete = stop in ("max_tokens", "model_context_window_exceeded", "pause_turn")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
-                "status": "incomplete" if stop in ("max_tokens", "model_context_window_exceeded") else "completed",
-                "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
-                else None,
+                "status": "incomplete" if incomplete else "completed",
+                "incomplete_details": details if incomplete or stop == "refusal" else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
                 "input_transformations": data.get("input_transformations"),
                 "usage": {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
@@ -1653,6 +1675,26 @@ def _plain(content: Any) -> str:
                    if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"))
 
 
+def _text_with_sources(block: dict[str, Any]) -> str:
+    """Keep web citation URLs when converting to a format that cannot replay the original annotations."""
+    text = str(block.get("text") or "")
+    sources: dict[str, str] = {}
+    for key in ("annotations", "citations"):
+        entries = block.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or (key == "annotations" and entry.get("type") != "url_citation"):
+                continue
+            url = entry.get("url")
+            if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in text:
+                sources.setdefault(url, str(entry.get("title") or ""))
+    if not sources:
+        return text
+    links = [f"- [{title}]({url})" if title else f"- {url}" for url, title in sources.items()]
+    return text + "\n\nSources:\n" + "\n".join(links)
+
+
 def _anthropic_parts(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content else []
@@ -1660,7 +1702,7 @@ def _anthropic_parts(content: Any) -> list[dict[str, Any]]:
     for p in content or []:
         t = p.get("type") if isinstance(p, dict) else None
         if t in ("input_text", "output_text", "text") and p.get("text"):
-            out.append({"type": "text", "text": p["text"]})
+            out.append({"type": "text", "text": _text_with_sources(p)})
         elif t == "refusal" and p.get("refusal"):
             out.append({"type": "text", "text": p["refusal"]})
         elif t in ("input_image", "image_url"):
@@ -1699,7 +1741,7 @@ def to_anthropic(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             o = it.get("output")
             push("user", [{"type": "tool_result", "tool_use_id": _anthropic_id(it.get("call_id"), id_map),
                            "content": o if isinstance(o, str) else (_anthropic_parts(o) or "")}])
-        elif t == "reasoning":
+        elif t in ("reasoning", "web_search_call"):
             continue
         elif role in ("developer", "system"):
             out.append({"role": "system", "content": _plain(it.get("content"))})
@@ -1741,9 +1783,12 @@ def to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if role == "assistant":
             texts: list[dict[str, Any]] = []
             for b in blocks:
-                if b.get("type") == "text" and b.get("text"):
-                    texts.append({"type": "output_text", "text": b["text"]})
-                elif b.get("type") == "tool_use":
+                kind = b.get("type")
+                if kind in _ANTHROPIC_SERVER_BLOCKS:
+                    continue
+                if kind == "text" and b.get("text"):
+                    texts.append({"type": "output_text", "text": _text_with_sources(b)})
+                elif kind == "tool_use":
                     if texts:
                         out.append({"type": "message", "role": "assistant", "content": texts})
                         texts = []
@@ -1775,7 +1820,7 @@ def responses_to_chat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     chat = Chat()
     for it in items:
         t, role = it.get("type"), it.get("role")
-        if t == "reasoning":
+        if t in ("reasoning", "web_search_call"):
             continue
         if t == "function_call":
             call = {"id": it.get("call_id"), "type": "function",
@@ -1794,7 +1839,10 @@ def responses_to_chat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             c = it.get("content")
             out.append({"role": "user", "content": c} if isinstance(c, str) else chat.user(_responses_parts(c or [])))
         elif role == "assistant":
-            text = _plain(it.get("content"))
+            c = it.get("content")
+            text = c if isinstance(c, str) else "".join(
+                _text_with_sources(p) for p in c or []
+                if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"))
             if text:
                 if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
                     out[-1]["content"] = (out[-1].get("content") or "") + text
