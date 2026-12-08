@@ -6,7 +6,13 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-08
+
 ### Added
+- `freehand acp` runs Freehand inside an editor or another client that speaks the Agent Client Protocol v1 (#67).
+  It streams replies and tool output, cancels a running turn, loads earlier sessions, and gives each session the
+  MCP servers its client supplies. It uses the same sign-in, settings and sessions as the terminal and browser
+  interfaces; see `docs/acp.md`.
 - The browser's image preview steps through the images shown together: the images of one reply, the attachments
   of one message, or the images waiting in the composer. Use the arrows at the sides or the Left and Right keys;
   a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
@@ -18,6 +24,9 @@ All notable changes to Freehand are recorded here. The format follows
   other server on `127.0.0.1` (a dev server, Jupyter) received the token and could use it to run commands as you.
   The page now keeps the token in its own storage and sends it in a header; images, PDF previews and the event
   stream use a short-lived, read-only ticket instead.
+- `freehand doctor` shows `***` in place of the user name and password of a proxy address (#271). It printed
+  `HTTPS_PROXY` and the other proxy variables as they were set, so the credentials ended up in output that is
+  often pasted into an issue.
 
 ### Fixed
 - In the desktop app, a session with MCP servers is told a command that reaches them. The command it was given
@@ -55,6 +64,16 @@ All notable changes to Freehand are recorded here. The format follows
   keychain turned off, so sign-in now asks first whether the GitHub sign-in may be kept in a file under
   `$FREEHAND_HOME/copilot-sdk` (`--allow-plaintext` answers in advance), and the documentation no longer says the
   keychain is used. A device code that expires before it is authorized is now reported as such (#344).
+- The browser interface previews, opens and downloads files a reply mentions when they are in another registered
+  worktree of the session's repository (#227).
+- A skill whose `SKILL.md` sets `disable-model-invocation: true` is no longer listed to the model; it remains a
+  slash command (#190).
+- A context overflow that a server reports as HTTP 500 or as an error inside the stream (Apple's `fm serve`, for
+  one) ends the turn once as a full context instead of being retried (#205).
+- `mistral-medium-3.5` at Mistral's API accepts the reasoning efforts the service supports, `none` and `high`, and
+  refuses the others before a session starts (#266).
+- DeepSeek v4 models hosted by Mistral no longer fail on a `thinking` field that Mistral rejects; they use
+  Mistral's `reasoning_effort` (#267).
 
 ## [0.1.3] - 2026-12-06
 
