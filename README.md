@@ -1,278 +1,94 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-header-dark.svg?v=bold-2">
-    <img src="docs/assets/readme-header-light.svg?v=bold-2" alt="Freehand. Give the model a freehand!" width="640">
-  </picture>
-</p>
+# Aelios Harness
 
-<p align="center">
-  <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
-  <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="LICENSE-AGPL.md"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
-</p>
+Aelios Harness 是一个放在本机的白盒编码 harness，基于 [microsoft/FreeHand](https://github.com/microsoft/FreeHand)，加上了 [Aelios](https://github.com/Aelios-project) 的记忆和工作方式。
 
-<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a></p>
+FreeHand 的思路没变：给前沿模型一段很短的运行说明和一个 `bash`，上下文怎么管、下一步做什么都由模型决定。这个分支在它上面补了几样长时间干活需要的东西：
 
-# Freehand
+- 后台任务
+- 图片
+- 交接信
+- 白盒记忆
+- 项目
+- 原生 `edit` / `grep`
 
-<!-- agentopt-series-line:start -->
-> 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
-<!-- agentopt-series-line:end -->
+所有东西都是普通文件，打开就能看、能改、能回滚。
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
-  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/weekly?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
-</p>
+> Alpha。和 FreeHand 一样**没有沙箱**：模型的命令以你的权限直接运行，不会先问。不信任的代码请放进容器或虚拟机里跑（见 [docs/container.md](docs/container.md) 和 [docs/security.md](docs/security.md)）。
 
-**An agent harness that leaves the decisions to the model.**
+## 比 FreeHand 多了什么
 
-Freehand gives a frontier model a runtime description of about 200 words, one `bash` tool, and control over its own
-context. Against Codex, Claude Code, Gemini CLI, OpenCode, Pi and DeepSeek Harness, on five benchmarks with three model
-families, it scored highest and cost least in every setting we ran, and it was fastest on average.
-
-**Use it with a frontier model.** Freehand leaves the decisions to the model, so it pays off when the model can make
-them well: with weaker models, traditional harnesses still do better ([Results](#results)).
-
-[Quick start](#quick-start) · [Paper](https://arxiv.org/abs/2612.02442) · [Usage](docs/usage.md) · [Gateways](docs/gateway.md) ·
-[Benchmarks](docs/benchmarks.md) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
-
-> Alpha. **Freehand has no sandbox:** the model's commands run with your permissions and nothing asks first. Use a
-> container or VM for code you do not trust ([how](docs/container.md)), and read the
-> [security model](docs/security.md).
-
-<p align="center">
-  <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand versus first-party harnesses, OpenCode, Pi and DeepSeek Harness, averaged over five benchmarks with GPT-6-astra and Claude Opus 5.5: best mean score (63.2%), lowest mean cost per task ($3.23) and fastest mean normalized time per task (31.7 minutes).">
-</p>
-
-## News
-
-- **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
-
-## Install
-
-Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
-**Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
-see [desktop/README.md](desktop/README.md) for build details.
-
-On macOS or Linux:
-
-```bash
-curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
-```
-
-Or install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
-
-```bash
-pip install freehand-ai
-# or: uv tool install freehand-ai
-```
-
-The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.12. If you
-already have uv, the same thing is `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
-`freehand update` upgrades the uv tool installation. To work on Freehand itself, see [Development](#development).
-
-## Quick start
-
-### Terminal
-
-```bash
-freehand login            # Continue with ChatGPT (Plus or Pro); or an API key: freehand login openai | anthropic
-cd your/project
-freehand                  # interactive session in this directory
-freehand -c               # continue the last session here
-freehand -p "fix the failing test"   # headless: activity on stderr, the final summary on stdout
-freehand web              # the same sessions in a browser window
-```
-
-Every command, key, slash command and setting is in [docs/usage.md](docs/usage.md) and
-[docs/config.md](docs/config.md).
-
-### Desktop app (beta)
-
-<p align="center">
-  <img src="docs/assets/desktop-demo.webp" width="900" alt="The Freehand desktop app opens with its animated logo. In the textkit project, the request 'Add a word_count function to textkit.py, with tests.' GPT-6-astra reads the code, adds the function and seven tests, runs them, and reports that all 12 tests pass.">
-  <br>
-  <sub>GPT-6-astra in the desktop app, from launch. The model's 22 seconds of work play at 2× speed.</sub>
-</p>
-
-The desktop app is optional. It puts files, changes, Git and a terminal next to the conversation, and shares its
-sessions and settings with the terminal, so a session started in one continues in the other.
-
-Unsigned preview installers (macOS Apple Silicon `.dmg`/`.zip` and Linux `.AppImage`, `.deb` and `.rpm`) are
-available on [GitHub Releases](https://github.com/microsoft/FreeHand/releases). Because signed and notarized macOS
-builds are not published yet, drag **Freehand.app** into **Applications** and clear the quarantine attribute once
-before opening:
-
-```bash
-xattr -cr /Applications/Freehand.app
-```
-
-Or build it from source (Node 22.12 or later, and `freehand` from [Install](#install)):
-
-```bash
-git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
-npm install
-npm run app        # builds desktop/dist/mac-arm64/Freehand.app; `npm start` runs it without building
-```
-
-Sign in from the app, or with `freehand login`. More in [desktop/README.md](desktop/README.md),
-[docs/web-ui.md](docs/web-ui.md) and [docs/workbench.md](docs/workbench.md).
-
-## The idea
-
-https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
-
-The Bitter Lesson holds that knowledge built into AI systems helps at first and is eventually outgrown by general
-methods. Mainstream harnesses build in a great deal: prompts prescribe how to approach a task, tool suites and
-timeouts fix how to act, and threshold compaction decides what to remember, all before the model has seen the task.
-For weaker models these presets are a crutch; for frontier models they become a cage. Freehand follows one rule:
-**give the model a shell, its own memory, and a meter, and let it decide everything else.**
-
-<p align="center">
-  <img src="docs/assets/harness-overview.png" width="900"
-       alt="Mainstream harnesses (Codex, Claude Code, Gemini CLI, OpenCode, Pi) give the model detailed instructions, 20+ preset tools, runtime reminders and auto-compaction at a fixed threshold. Freehand gives it a runtime description of about 200 words and one bash tool with model-set timeouts, and the model prunes its own history.">
-</p>
-
-| Decision | Typical harness | Freehand |
-|---|---|---|
-| How to approach the task (strategy) | rules, workflows and reminders in a long system prompt | a purely descriptive runtime prompt, with no rules |
-| What tools to use (execution) | dozens of pre-designed tools | one `bash` tool, from which the model builds what the task needs |
-| How long a command runs (execution) | fixed timeouts and poll intervals | the model sets each command's timeout and can run jobs detached |
-| What stays in context (memory) | automatic compaction at a fixed threshold | the model manages its own context at runtime |
-
-Automatic compaction is still available as an option and is off by default. If you prefer it, turn it on in
-**Settings → Context** or in `config.json`; see [docs/config.md](docs/config.md#optional-context-compaction).
-Its implementation is adapted from [pi](https://github.com/badlogic/pi-mono).
-
-Before the task begins the model sees about 0.35K tokens and one tool. After every turn it also sees its own meter:
-context size, tokens (with the cached share), cost and elapsed time.
-
-The model-facing side stays this small on purpose. The human-facing side is complete: the desktop app (beta), a
-browser interface (`freehand web`) and a terminal interface, with streaming Markdown, interrupt, sessions and resume,
-per-turn undo, model switching, cost and context display, and HTML export.
-[`freehand acp`](docs/acp.md) also exposes the same agent over ACP v1 for editors and other local clients.
-
-## Results
-
-Across 11 settings (five benchmarks with GPT-6-astra, Claude Opus 5.5 and Gemini 4 Carbon), Freehand had the highest
-score and the lowest cost in every one, and the shortest mean time per task. Against the first-party harnesses it
-scored 5.1 points higher at 49% lower cost, and it also beat OpenCode, Pi, DeepSeek Harness and the bash-only
-mini-swe-agent. In a controlled side-by-side rerun on the same machines and API endpoints, each of the other harnesses
-took 17–62% longer.
-
-| Benchmark | Model | Freehand (score · cost per task) | First-party harness (score · cost per task) |
-|---|---|---|---|
-| Terminal-Bench 4 | GPT-6-astra | **57.1%** · **$3.12** | Codex 54.6% · $5.88 |
-| | Claude Opus 5.5 | **61.9%** · **$3.38** | Claude Code 54.9% · $4.91 |
-| | Gemini 4 Carbon | **57.1%** · **$8.76** | Gemini CLI 49.5% · $13.72 |
-| Terminal-Bench Science | GPT-6-astra | **63.8%** · **$7.71** | Codex 58.1% · $12.99 |
-| | Claude Opus 5.5 | **55.2%** · **$8.16** | Claude Code 54.3% · $12.86 |
-| Agents' Last Exam | GPT-6-astra | **67.5%** · **$1.92** | Codex 63.6% · $4.45 |
-| | Claude Opus 5.5 | **66.5%** · **$1.16** | Claude Code 62.2% · $2.29 |
-| OSWorld 2.1 | GPT-6-astra | **76.2%** · **$3.96** | Codex 68.3% · $14.94 |
-| | Claude Opus 5.5 | **80.1%** · **$2.09** | Claude Code 74.9% · $7.49 |
-| AutomationBench | GPT-6-astra | **49.5%** · **$0.56** | Codex 44.8% · $0.89 |
-| | Claude Opus 5.5 | **54.4%** · **$0.19** | Claude Code 47.9% · $0.27 |
-
-With lower-tier models the order reverses. On Terminal-Bench 4 the first-party harness scores higher with GPT-6 Sol
-(Codex 34.9% vs. 29.2%), Claude Sonnet 5.5 (Claude Code 41.6% vs. 34.9%) and DeepSeek V4.1 Flash (DeepSeek Harness
-28.9% vs. 23.8%). Freehand is built for frontier models; with a smaller model, that model's first-party harness may
-serve you better.
-
-The other baselines, ablations and analysis are in the paper; [docs/benchmarks.md](docs/benchmarks.md) shows how to
-run the benchmarks with Freehand.
-
-## Models and providers
-
-| Provider | How to sign in |
+| 功能 | 说明 |
 |---|---|
-| OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
-| Anthropic | `freehand login anthropic`, then `freehand --provider anthropic` |
-| GitHub Copilot (experimental) | [Install the optional SDK](docs/copilot.md), then `freehand login copilot` |
-| Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
-| Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |
-| Google Vertex AI | `pip install 'freehand-ai[vertex]'` and `gcloud auth application-default login`, then `freehand login vertex` (Gemini) or `freehand login vertex-claude`, with the project |
-| Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
+| **后台任务** `job` | `bash` 超时后命令不会被杀，转成后台任务继续跑。模型用 `job` 列出任务、按游标读新增日志、停止进程组。重启后任务记录还在。 |
+| **图片** `read_image` | 图片只在当轮发给模型，之后折叠成带 32 位 key 的占位符，用 `<pic-summary>` 留下文字摘要。以后要再看，就用 key 重新打开。会话里原有的历史图片不折叠。 |
+| **交接信** `/handoff` | 上下文快满时（默认窗口的 78%），同一个模型按固定五段，用第一人称给下一个自己写一封信：目标与约束、已确认的事实、已完成改动、现场状态、下一步。写完后旧对话归档，只保留最近几轮原文。`/compact` 是它的别名。 |
+| **白盒记忆** | 与 [Aelios Lite](https://git.dan9.si/Aelios-project/Aelios-lite) 兼容的记忆库，默认在 `~/.freehand/memory`：`core.md` 加 `entries/*.md`，索引在 `.aelios-lite/index.db`。每轮自动注入核心和命中的条目。模型可以检索、写入、修改，每次改动都有历史。默认每 6 轮或空闲 3 分钟跑一次 `/remember`，把值得记的决定和偏好存下来。聊天只归档可见文字。 |
+| **项目** | 类似 Claude Projects：一个文件夹，加上它的说明和共享资料。元数据放在 `~/.freehand/projects/<slug>/`，不进仓库。记忆按 `global` 和 `project:<slug>` 分作用域，跨项目读写会被拒绝。 |
+| **`edit` / `grep`** | `edit` 做精确、唯一匹配的文本替换，原子写入、可撤销。`grep` 用固定版本的 [sift-light](https://www.npmjs.com/package/sift-light) 做普通精确搜索，需要 Node.js 22.19+；不需要的话在配置里设 `"grep": false`。 |
+| **Aelios 外观** | Web 界面换成 Aelios 的星夜 / 晨雾主题，多了“今天”概览：正在跑的会话、下一次交接的位置、后台任务、交接记录、记忆和图片。交接信的正文和路径不会发到页面。 |
 
-`/model` switches the model, and the provider with it, in a running session.
+配置项都在 [docs/config.md](docs/config.md)，见其中 Native edit and grep、Handoff letters、White-box memory 几节。
 
-## Security
+## 安装
 
-Freehand is a local tool that acts with your permissions. It has no sandbox and no approval prompt: you draw the
-boundary around Freehand, and inside it every decision is the model's.
-
-- Commands run as you, with your files, network, credentials and environment variables.
-- For code you do not trust, use a container or VM: [docs/container.md](docs/container.md).
-- Repository content is untrusted input. `AGENTS.md` and project skills load only in folders you have trusted.
-- No telemetry. Freehand talks only to the model service and MCP servers you configure (in the web and desktop
-  interfaces, public web links in replies also load site favicons from Google's favicon service; see
-  [docs/security.md](docs/security.md)).
-
-The full model, including undo, local files and the browser interface, is in [docs/security.md](docs/security.md). To
-report a vulnerability, see [SECURITY.md](SECURITY.md).
-
-## Development
+支持 macOS 和 Linux（Windows 可用 WSL2）。需要 [uv](https://docs.astral.sh/uv/)：
 
 ```bash
-git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
+uv tool install --python 3.12 git+https://github.com/Aelios-project/Aelios-harness
+```
+
+装好后命令仍然叫 `freehand`，会和上游 FreeHand 的安装互相覆盖，两个只能留一个。
+
+## 用法
+
+```bash
+cd your/project
+freehand            # 终端界面
+freehand web        # 浏览器界面
+freehand -p "修一下失败的测试"   # 一次性无头运行
+```
+
+登录、模型、网关等用法和上游一样，见 [docs/usage.md](docs/usage.md) 和 [docs/gateway.md](docs/gateway.md)。
+
+### 桌面版
+
+桌面版可选，会把文件、改动、Git 和终端放在对话旁边，和终端共用会话与设置。目前支持 macOS（Apple Silicon / Intel）和 Linux (x64)，原生 Windows coming soon。这个分支还没发布安装包，需要从源码构建（Node 22.12 或以上，并先装好上面的 `freehand`）：
+
+```bash
+git clone https://github.com/Aelios-project/Aelios-harness.git && cd Aelios-harness/desktop
+npm install
+npm run app        # 构建 desktop/dist/mac-arm64/Freehand.app；`npm start` 不构建直接运行
+```
+
+更多见 [desktop/README.md](desktop/README.md)、[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)。
+
+### 共用一份记忆
+
+记忆库就是一个 Aelios Lite 目录。想让 Claude Code、Pi 等其他工具和它共用同一份记忆，把 Aelios Lite 的 stdio MCP 指向同一个目录即可：
+
+```bash
+node /path/to/Aelios-lite/bin/aelios-lite-mcp.mjs --vault ~/.freehand/memory
+```
+
+## 开发
+
+```bash
 uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+uv run pyflakes src tests .github/scripts          # 必须没有输出
+uv run pytest -q tests/test_runtime.py -k <name>   # 改哪里跑哪里
+uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
 ```
 
-The code layout and the rules for a change are in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+更多约定见 [AGENTS.md](AGENTS.md) 和 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-<!-- agentopt-series:start -->
-## 🧭 AgentOpt Series
+## 仓库与同步
 
-Freehand is part of the **AgentOpt** series from Microsoft Research. Each project tackles one part of an agent system: its skills, its training environments, the evaluator that judges it, or the harness it runs in. Projects are listed by release date.
+- 日常开发在 [git.dan9.si/Aelios-project/Aelios-harness](https://git.dan9.si/Aelios-project/Aelios-harness)，GitHub 上的 [Aelios-project/Aelios-harness](https://github.com/Aelios-project/Aelios-harness) 是镜像。
+- 会定期合并上游 FreeHand 的 `main`。
+- 改动记录在 [CHANGELOG.md](CHANGELOG.md)。
 
-| Project | What it does | Paper | Code | Project page |
-|---|---|---|---|---|
-| SkillLens | Studies what makes model-generated skills useful, from experience to extraction to use | [arXiv](https://arxiv.org/abs/2605.23899) | [Code](https://github.com/microsoft/SkillLens) | [Project page](https://microsoft.github.io/SkillLens/) |
-| SkillOpt | Trains reusable natural-language skills for frozen agents | [arXiv](https://arxiv.org/abs/2605.23904) | [Code](https://github.com/microsoft/SkillOpt) | [Project page](https://microsoft.github.io/SkillOpt/) |
-| Resource2Skill | Distills human tutorials and resources into executable agent skills | [arXiv](https://arxiv.org/abs/2606.29538) | [Code](https://github.com/microsoft/Resource2Skill) | [Project page](https://microsoft.github.io/Resource2Skill/) |
-| EnvOpt | Builds the training environments an agent needs | [arXiv](https://arxiv.org/abs/2611.41901) | [Code](https://github.com/microsoft/EnvOpt) | [Project page](https://microsoft.github.io/EnvOpt/) |
-| EvalOpt | Evolves evaluators for open-ended tasks from human feedback | [arXiv](https://arxiv.org/abs/2612.02431) | [Code](https://github.com/microsoft/EvalOpt) | [Project page](https://microsoft.github.io/EvalOpt/) |
-| **Freehand** (this repo) | An agent harness that leaves the decisions to the model | [arXiv](https://arxiv.org/abs/2612.02442) | [Code](https://github.com/microsoft/FreeHand) | [Project page](https://microsoft.github.io/FreeHand/) |
+## 许可
 
-More AgentOpt projects are on the way. Overview: [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
-<!-- agentopt-series:end -->
+本仓库以 **AGPL-3.0-only** 发布，全文见 [LICENSE-AGPL.md](LICENSE-AGPL.md)。它派生自 Microsoft 的 FreeHand，FreeHand 原有的 MIT 许可保留在 [LICENSE](LICENSE)。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-## Contributing
-
-This project welcomes contributions and suggestions. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Citation
-
-If you find Freehand useful in your research, please cite:
-
-```bibtex
-@article{zeng2026freehand,
-  title  = {Freehand: The Bitter Lesson Comes to Agent Harnesses},
-  author = {Zeng, Zezi and Zhao, Yuke and Tian, Muzhao and Yang, Yifan and Dai, Qi and Liu, Bei and Qiu, Kai
-            and Zhuang, Bohan and Zhu, Jihua and Luo, Chong},
-  journal = {arXiv preprint arXiv:2612.02442},
-  year   = {2026}
-}
-```
-
-## Trademarks
-
-This project may contain trademarks or logos for projects, products, or services. Authorized use of Microsoft
-trademarks or logos is subject to and must follow
-[Microsoft's Trademark & Brand Guidelines](https://www.microsoft.com/legal/intellectualproperty/trademarks/usage/general).
-Use of Microsoft trademarks or logos in modified versions of this project must not cause confusion or imply Microsoft
-sponsorship. Any use of third-party trademarks or logos are subject to those third-party's policies.
-
-Freehand is not affiliated with or endorsed by OpenAI, Anthropic or Google. ChatGPT, Codex, Claude, Claude Code,
-Gemini and Gemini CLI are trademarks of their owners and are named here only to describe compatibility.
-
-## License
-
-Aelios Harness is a derivative of Freehand. The Aelios Harness changes are licensed under
-[AGPL-3.0-only](LICENSE-AGPL.md). The original Freehand source remains under the
-[MIT License](LICENSE), and its copyright and permission notice is preserved in that file.
+FreeHand 的论文和基准测试结果见 [上游项目页](https://microsoft.github.io/FreeHand/) 与 [arXiv:2612.02442](https://arxiv.org/abs/2612.02442)。

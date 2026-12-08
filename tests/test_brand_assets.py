@@ -76,19 +76,17 @@ def test_web_serves_the_same_brand_assets_that_ship_on_disk():
         assert data == (ROOT / "src/freehand/web" / name).read_bytes()
 
 
-def test_readme_references_both_updated_headers_with_a_shared_cache_version():
-    readme = (ROOT / "README.md").read_text()
-    urls = re.findall(r'(?:srcset|src)="(docs/assets/readme-header-(?:light|dark)\.svg\?v=[^"]+)"', readme)
-    assert len(urls) == 2
-    assert {url.split("?")[0] for url in urls} == {
-        "docs/assets/readme-header-light.svg", "docs/assets/readme-header-dark.svg",
-    }
-    assert len({url.split("?v=")[1] for url in urls}) == 1
-    assert all((ROOT / url.split("?")[0]).is_file() for url in urls)
+def test_readme_header_assets_stay_for_the_translated_readmes():
+    # The Aelios Harness README.md is its own; FreeHand's translated READMEs still show these headers.
+    for name in ("README.zh-CN.md", "README.ja.md"):
+        readme = (ROOT / name).read_text()
+        urls = re.findall(r'(?:srcset|src)="(docs/assets/readme-header-(?:light|dark)\.svg\?v=[^"]+)"', readme)
+        assert len(urls) == 2 and len({url.split("?v=")[1] for url in urls}) == 1
+        assert all((ROOT / url.split("?")[0]).is_file() for url in urls)
 
 
-def test_readme_shows_the_benchmark_chart_after_the_title():
+def test_readme_points_to_the_upstream_results():
     readme = (ROOT / "README.md").read_text()
-    chart = "docs/assets/readme-header-benchmarks.png"
-    assert readme.index("\n# Freehand\n") < readme.index(chart) < readme.index("\n## The idea\n")
-    assert (ROOT / chart).is_file()
+    assert readme.startswith("# Aelios Harness\n")
+    assert "https://github.com/microsoft/FreeHand" in readme and "arXiv:2612.02442" in readme
+    assert (ROOT / "docs/assets/readme-header-benchmarks.png").is_file()
