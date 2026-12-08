@@ -150,10 +150,10 @@ Coding sessions give the model two small native tools in addition to bash:
 
 ## Web search and page reading
 
-Ask the model to look up something current or give it a URL to read. On supported OpenAI Responses connections,
-including ChatGPT sign-in, and official Anthropic connections, Freehand offers the provider's built-in search. When
-native search is unavailable, the model can call `web_search` with a configured Tavily, Brave, Exa, Serper or SearXNG
-connection. It returns titles, URLs and short excerpts.
+Ask the model to look up something current or give it a URL to read. Freehand can use the chat provider’s built-in
+search, the saved ChatGPT sign-in, or Tavily, Brave, Exa, Serper and SearXNG. Sign in once with `freehand login` to
+make ChatGPT search available across model connections, or select a shared search provider in your global settings.
+The `web_search` tool returns URLs and any titles or excerpts supplied by the search backend.
 
 `web_fetch` reads a specific public HTTP or HTTPS URL from Freehand. It returns readable HTML or plain text with the
 source URL, and can return raw text for inputs such as JSON. It stops when a site requires interactive verification.

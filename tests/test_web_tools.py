@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, say, transcript
 from freehand import session
 from freehand.runtime import compaction, providers, sidechain, web
@@ -299,7 +300,7 @@ def test_search_adapter_request_and_filtered_results(monkeypatch, name, endpoint
 def test_search_uses_environment_then_saved_key_and_provider_priority(monkeypatch):
     envs = web.DEFAULTS["api_key_envs"]
     saved = {env: "saved-test-key" for env in envs.values()}
-    monkeypatch.setattr(providers._auth, "Store", lambda: SimpleNamespace(api_keys=lambda: saved))
+    monkeypatch.setattr(providers._auth, "Store", lambda: SimpleNamespace(api_keys=lambda: saved, has_login=lambda: False))
     for env in envs.values():
         monkeypatch.delenv(env, raising=False)
 
@@ -314,6 +315,101 @@ def test_search_uses_environment_then_saved_key_and_provider_priority(monkeypatc
     msg = web.search({"query": "example"}, {})
     assert all(env in msg for env in envs.values())
     assert "web.searxng_url" in msg
+
+
+def test_chatgpt_search_through_a_different_model_route(tmp_path, monkeypatch):
+    server = FakeChat([
+        {"tool_calls": [("web_search", {"query": "release notes", "limit": 2, "domains": ["docs.example"],
+                                       "recency": "week"})]},
+        {"content": "Found the release notes."},
+    ])
+    cited = "https://docs.example/releases"
+    supplemental = "https://help.docs.example/changelog"
+    items = [
+        {"type": "web_search_call", "action": {"sources": [{"url": cited}, {"url": supplemental},
+                                                            {"url": "https://unrelated.example/"}]}},
+        {"type": "message", "content": [{"annotations": [{"type": "url_citation", "url": cited,
+                                                           "title": "Release notes"}]}]},
+    ]
+    events = [{"type": "response.output_item.done", "output_index": i, "item": item}
+              for i, item in enumerate(items)]
+    events.append({"type": "response.completed", "response": {"status": "completed"}})
+    stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+    auth_store = SimpleNamespace(has_login=lambda: True, access_token=lambda **_: "subscription-test-token",
+                                 api_keys=lambda: {})
+    monkeypatch.setattr(web.auth, "Store", lambda: auth_store)
+    real_opener = urllib.request.build_opener
+    monkeypatch.setattr(web, "datetime", SimpleNamespace(now=lambda zone: datetime(2026, 1, 8, tzinfo=zone)))
+
+    def build_opener(*handlers):
+        if len(handlers) != 1 or not isinstance(handlers[0], web._NoRedirect):
+            return real_opener(*handlers)
+
+        def open_search(request, timeout):
+            assert request.full_url == "https://api.openai.com/v1/responses"
+            assert request.get_header("Authorization") == "Bearer subscription-test-token"
+            assert timeout == 20
+            body = json.loads(request.data)
+            assert body["model"] == web.CHATGPT_SEARCH_MODEL
+            assert body["tools"] == [{"type": "web_search", "external_web_access": False,
+                                      "filters": {"allowed_domains": ["docs.example"]}}]
+            assert body["tool_choice"] == {"type": "web_search"}
+            assert body["input"] == [{"role": "user", "content": "release notes (site:docs.example)\n"
+                                     "Prefer results published or updated on or after 2026-01-01."}]
+            assert body["store"] is False
+            return Page(stream)
+
+        return SimpleNamespace(open=open_search)
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    try:
+        agent = make_agent(tmp_path, server.url, provider=providers.CHAT, model="gateway-model",
+                           web={"search_mode": "cached"})
+        assert agent.submit("Private context. Find the release notes.") == ("replied", "Found the release notes.")
+    finally:
+        server.close()
+    answer = next(item["content"] for item in server.requests[1]["messages"] if item["role"] == "tool")
+    assert "provider=chatgpt" in answer and "Release notes" in answer
+    assert answer.count(cited) == 1 and supplemental in answer and "unrelated.example" not in answer
+    assert "subscription-test-token" not in json.dumps(server.requests)
+
+
+@pytest.mark.parametrize("backend", ["chatgpt", *web.API_PROVIDERS])
+def test_explicit_shared_backend_takes_effect_in_an_open_native_session(tmp_path, monkeypatch, backend):
+    agent = make_agent(tmp_path)
+    assert agent._native_web_search_spec()
+    shared = {"search_provider": backend, "searxng_url": "https://search.example", "search_mode": "cached",
+              "api_key_envs": {"tavily": "SHARED_TAVILY_KEY"}}
+    session.save_setting("web", shared)
+    assert agent._native_web_search_spec() is None
+    assert any(tool.get("name") == "web_search" for tool in agent.tools)
+    assert agent.cfg.get("web", {}).get("search_provider") != backend
+    envs = {**web.DEFAULTS["api_key_envs"], **shared["api_key_envs"]}
+    monkeypatch.setattr(web, "_api_key", {name: "test-key" for name in envs.values()}.get)
+    rows = [{"url": "https://docs.example/", "title": "Docs"}]
+    monkeypatch.setattr(web, "_chatgpt_search", lambda opts, *_: rows if opts["search_mode"] == "cached" else [])
+    monkeypatch.setattr(web, "_search_results", lambda name, _key, _opts, *_:
+                        (rows, "url", "content") if name == backend else ([], "url", "content"))
+    result = agent.tool_web_search({"query": "docs"})
+    assert f"provider={backend}" in result and "https://docs.example/" in result
+    session.save_setting("web", {"search_enabled": False})
+    assert not any(tool.get("name") == "web_search" for tool in agent.tools)
+    assert agent.tool_web_search({"query": "docs"}) == "web_search: disabled in web settings"
+    assert agent._web_fetch_enabled()
+
+
+def test_auto_search_uses_configured_api_if_chatgpt_fails(monkeypatch):
+    monkeypatch.setattr(web.auth, "Store", lambda: SimpleNamespace(has_login=lambda: True))
+    monkeypatch.setattr(web, "_api_key", lambda env: "brave-test-key" if env == "BRAVE_API_KEY" else None)
+
+    def subscription_failed(*_):
+        raise web.WebError("ChatGPT search returned HTTP 429")
+
+    monkeypatch.setattr(web, "_chatgpt_search", subscription_failed)
+    monkeypatch.setattr(web, "_search_json", lambda *_a, **_kw: {"web": {"results": [{"url": "https://docs.example/"}]}})
+    assert "provider=brave" in web.search({"query": "docs"}, {})
+    assert web.search({"query": "docs"}, {"web": {"search_provider": "chatgpt"}}) == (
+        "web_search: ChatGPT search returned HTTP 429")
 
 
 def test_search_never_forwards_credentials_to_redirect(loopback):

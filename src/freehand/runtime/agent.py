@@ -1049,32 +1049,35 @@ class Agent:
         opts = _web.settings(self.cfg)
         return bool(self.cfg.get("harness_tools") and opts["enabled"] and opts["fetch_enabled"])
 
-    def _web_search_route(self) -> tuple[str, ...]:
+    def _web_search_route(self, opts: dict[str, Any]) -> tuple[str, ...]:
         keys = ("provider", "api_base", "model", "auth", "connection_id")
-        return (*[str(self.cfg.get(key) or "") for key in keys], _web.settings(self.cfg)["search_mode"])
+        return (*[str(self.cfg.get(key) or "") for key in keys], opts["search_mode"])
 
-    def _native_web_search_spec(self, provider_name: str | None = None) -> dict[str, Any] | None:
+    def _native_web_search_spec(self, provider_name: str | None = None, *,
+                                opts: dict[str, Any] | None = None) -> dict[str, Any] | None:
         if self._compacting or self._sidechain_active or self._summary_request is not None:
             return None
         if not self.cfg.get("harness_tools"):
             return None
         if provider_name is not None and provider_name != (self.cfg.get("provider") or _providers.RESPONSES):
             return None
-        if (_web.settings(self.cfg)["search_provider"] == "auto"
-                and self._web_search_route() in self._native_web_search_off):
+        opts = _web.search_settings(self.cfg) if opts is None else opts
+        if opts["search_provider"] == "auto" and self._web_search_route(opts) in self._native_web_search_off:
             return None
-        return _web.native_search_tool(self.cfg)
+        return _web.native_search_tool(self.cfg, opts)
 
     def _client_web_search_enabled(self) -> bool:
-        opts = _web.settings(self.cfg)
+        opts = _web.search_settings(self.cfg)
         return bool(self.cfg.get("harness_tools") and opts["enabled"] and opts["search_enabled"]
-                    and opts["search_provider"] not in ("off", "native") and self._native_web_search_spec() is None)
+                    and opts["search_provider"] not in ("off", "native")
+                    and self._native_web_search_spec(opts=opts) is None)
 
     def _fallback_web_search(self, code: str | None, body: str) -> bool:
-        if (_web.settings(self.cfg)["search_provider"] != "auto" or self._native_web_search_spec() is None
+        opts = _web.search_settings(self.cfg)
+        if (opts["search_provider"] != "auto" or self._native_web_search_spec(opts=opts) is None
                 or not _web.is_native_search_rejection(code, body)):
             return False
-        self._native_web_search_off.add(self._web_search_route())
+        self._native_web_search_off.add(self._web_search_route(opts))
         self.log("web search: this model route does not support native search, switching to the search API tool")
         self.journal("web_search_fallback", provider=self.cfg.get("provider"), code=code)
         return True
