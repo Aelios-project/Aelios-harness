@@ -70,7 +70,7 @@ def test_update_uses_the_installer(tmp_path):
     pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
     pkg.parent.mkdir(parents=True)
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
-    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/microsoft/FreeHand"]
+    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/Aelios-project/Aelios-harness"]
     (tmp_path / "pipx_metadata.json").write_text("{}")
     assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
     (tmp_path / "uv-receipt.toml").write_text("")
@@ -113,7 +113,7 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     run = lambda **extra: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
                                          env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
     run()
-    assert "tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand" in log.read_text()
+    assert "tool install --upgrade --python 3.12 git+https://github.com/Aelios-project/Aelios-harness" in log.read_text()
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
     assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()

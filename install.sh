@@ -1,13 +1,13 @@
 #!/bin/sh
 # Install Freehand with uv, which also provides the Python it runs on; nothing else needs to be installed first.
 #
-#   curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
+#   curl -LsSf https://raw.githubusercontent.com/Aelios-project/Aelios-harness/main/install.sh | sh
 #
 # Freehand is built from its source on GitHub; it is not published on PyPI yet. FREEHAND_INSTALL_SPEC picks something
 # else to install, for example a local checkout. Run it again, or `freehand update`, to upgrade.
 set -eu
 
-spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
+spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/Aelios-project/Aelios-harness}"
 caller_path="$PATH"     # the PATH of the shell that ran this, which is where `freehand` is typed next
 
 if ! command -v uv >/dev/null 2>&1; then

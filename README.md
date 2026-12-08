@@ -31,11 +31,19 @@ FreeHand 的思路没变：给前沿模型一段很短的运行说明和一个 `
 
 ## 安装
 
-支持 macOS 和 Linux（Windows 可用 WSL2）。需要 [uv](https://docs.astral.sh/uv/)：
+支持 macOS 和 Linux（Windows 可用 WSL2）。一行安装（没有 [uv](https://docs.astral.sh/uv/) 会先自动装上，再用它自带的 Python 3.12 装 Aelios Harness）：
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/Aelios-project/Aelios-harness/main/install.sh | sh
+```
+
+已经有 uv 的话，等价于：
 
 ```bash
 uv tool install --python 3.12 git+https://github.com/Aelios-project/Aelios-harness
 ```
+
+装好后运行 `freehand login` 登录（或配置自己的网关），然后在项目目录里运行 `freehand`。以后用 `freehand update` 升级，会从本仓库拉最新版。
 
 装好后命令仍然叫 `freehand`，会和上游 FreeHand 的安装互相覆盖，两个只能留一个。
 
