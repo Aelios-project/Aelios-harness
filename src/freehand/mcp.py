@@ -129,6 +129,7 @@ class Stdio:
         except queue.Empty:
             raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
         if message is None:
+            self.inbox.put(None)
             try:
                 self.proc.wait(min(timeout, 0.1))
             except subprocess.TimeoutExpired:
@@ -292,21 +293,31 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
 
 
 def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+    if isinstance(timeout, bool) or not (0 < timeout < float("inf")):
+        raise McpError("timeout must be a positive finite number")
+    body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    buf = bytearray()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        s.connect(str(sock_path))
-        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        s.shutdown(socket.SHUT_WR)
-        chunks: list[bytes] = []
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    raw = b"".join(chunks).decode("utf-8", "replace").strip()
+        try:
+            s.connect(str(sock_path))
+            s.sendall(body)
+            s.shutdown(socket.SHUT_WR)
+            while chunk := s.recv(65536):
+                buf.extend(chunk)
+        except TimeoutError:
+            raise McpError(f"no answer from the server in {timeout:g} seconds") from None
+        except OSError as exc:
+            raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
+    raw = buf.decode("utf-8", "replace").strip()
     if not raw:
         raise McpError("the persistent MCP proxy closed without answering")
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise McpError("the persistent MCP proxy returned an invalid reply") from None
+    if not isinstance(data, dict):
+        raise McpError("the persistent MCP proxy returned an invalid reply")
     if data.get("error"):
         raise McpError(str(data["error"]))
     return data
@@ -376,7 +387,13 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
                     try:
                         req = json.loads(buf.decode("utf-8", "replace") or "{}")
                         op = req.get("op")
+                        req_timeout = req.get("timeout")
                         with lock:
+                            client.timeout = (float(req_timeout)
+                                              if isinstance(req_timeout, (int, float))
+                                              and not isinstance(req_timeout, bool)
+                                              and 0 < req_timeout < float("inf")
+                                              else TIMEOUT_S)
                             if op == "ping":
                                 reply: dict[str, Any] = (
                                     {"ok": True} if _client_alive(client) else {"error": "the server stopped"}
@@ -449,11 +466,11 @@ class PersistentClient:
         pass
 
     def tools(self) -> list[dict[str, Any]]:
-        return list(_sock_call(self.sock, {"op": "tools"}, self.timeout).get("tools") or [])
+        return list(_sock_call(self.sock, {"op": "tools", "timeout": self.timeout}, self.timeout).get("tools") or [])
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return dict(_sock_call(self.sock, {"op": "call", "tool": tool, "arguments": arguments},
-                               self.timeout).get("result") or {})
+        payload = {"op": "call", "tool": tool, "arguments": arguments, "timeout": self.timeout}
+        return dict(_sock_call(self.sock, payload, self.timeout).get("result") or {})
 
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
