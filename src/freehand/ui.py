@@ -119,7 +119,8 @@ NOT_VERBS = {"anything", "billing", "ceiling", "evening", "everything", "morning
 def compaction_note(data: dict[str, Any]) -> str:
     if data.get("error"):
         return "Context compaction skipped: " + str(data["error"])
-    return (f"Context compacted: {int(data.get('tokens_before') or 0):,} → "
+    head = "Context nearly full, compacted as a fallback" if data.get("fallback") else "Context compacted"
+    return (f"{head}: {int(data.get('tokens_before') or 0):,} → "
             f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; original transcript archived")
 
 

@@ -140,6 +140,7 @@ https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
 
 自动压缩仍作为可选功能保留，默认关闭。如果你更喜欢它，可以在 **Settings → Context** 或 `config.json` 中打开，
 详见 [docs/config.md](docs/config.md#optional-context-compaction)。
+自动压缩关闭时，仍有一个兜底：只有上下文即将超出模型窗口时才压缩一次，避免小模型在这里中断。
 其实现改写自 [pi](https://github.com/badlogic/pi-mono)。
 
 任务开始前，模型看到的只有约 0.35K 个 token 和一个工具。每一轮结束后，模型还能看到自己的用量：上下文大小、token 数

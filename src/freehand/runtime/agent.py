@@ -1393,10 +1393,10 @@ class Agent:
 
     def compact_context(self, *, force: bool = False) -> bool:
         opts = _compaction.settings(self.cfg)
-        if not opts["enabled"]:
-            return False
         before = _compaction.context_tokens(self)
-        limit = _compaction.threshold(self.cfg, opts)
+        # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
+        # model that keeps its own context short never gets there. The person's start point is for opting in.
+        limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
         if not force and (limit is None or before <= limit):
             return False
         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
@@ -1406,7 +1406,8 @@ class Agent:
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        self.observe("compaction_start", tokens_before=before, reason="overflow" if force else "threshold")
+        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
+        self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
             self._compacting = True
@@ -1481,7 +1482,7 @@ class Agent:
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason="overflow" if force else "threshold")
+                              reason=reason, fallback=not opts["enabled"])
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
@@ -1720,7 +1721,7 @@ class Agent:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
-                if _compaction.settings(self.cfg)["enabled"] and _compaction.overflow(exc):
+                if _compaction.overflow(exc):
                     if not overflow_compacted and self.compact_context(force=True):
                         overflow_compacted = True
                         continue

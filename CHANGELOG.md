@@ -6,6 +6,11 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Context compaction has a last-resort fallback: while automatic summaries are off, Freehand summarizes once only
+  when the context would no longer fit the model's window (or the service reports an overflow), instead of ending
+  the turn as *context full*. Models that manage their own context never reach it.
+
 ### Fixed
 - Copying a selection with the mouse in the terminal keeps the text as it was written: lines wrapped to fit the
   terminal's width are joined again, and your own messages are copied without the indent beside them. The
