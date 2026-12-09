@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import subprocess
@@ -60,6 +61,29 @@ def store_for(workdir: Path) -> Path:
     return root / "snapshots" / f"{workdir.resolve().name or 'root'}-{key}"
 
 
+def ignores_case(folder: Path) -> bool:
+    """Whether names in *folder* ignore case, as on a Windows drive in WSL. An entry with a letter in its name tells
+    (the same file under the name with its case swapped); the folder's own name speaks for its parent, as a fallback."""
+    try:
+        entries = list(itertools.islice(folder.iterdir(), 200))
+    except OSError:
+        return False
+    for path in [*entries, folder]:
+        swapped = path.name.swapcase()
+        if swapped == path.name:
+            continue
+        try:
+            own = os.lstat(path)
+        except OSError:
+            continue
+        try:
+            other = os.lstat(path.with_name(swapped))
+        except OSError:
+            return False
+        return (own.st_dev, own.st_ino) == (other.st_dev, other.st_ino)
+    return False
+
+
 class Snapshots:
     def __init__(self, session_dir: Path, workdir: Path) -> None:
         own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
@@ -70,6 +94,7 @@ class Snapshots:
         self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
+        self._ignore_case: bool | None = None
         home = Path.home().resolve()
         if workdir.resolve() in (home, Path("/")):
             self.disabled = f"undo is off when working directly in {workdir}"
@@ -101,10 +126,17 @@ class Snapshots:
 
     def _git(self, *args: str, check: bool = True) -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
+        # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
+        # looks like a new file beside the old one, and undo deletes the only copy. Given on every call, so
+        # repositories made before this are covered too.
+        if self._ignore_case is None:
+            self._ignore_case = ignores_case(self.workdir)
+        case = ["-c", "core.ignorecase=true"] if self._ignore_case else []
         try:
             with self._locked():
                 out = subprocess.run(
-                    [*GIT, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
+                    [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
                     cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
                     env=env)
         except FileNotFoundError:
