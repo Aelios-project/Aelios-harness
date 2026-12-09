@@ -25,6 +25,7 @@ from typing import Any
 from rich import box
 from rich._loop import loop_first
 from rich.console import COLOR_SYSTEMS, Console, Group
+from rich.containers import Lines
 from rich.markdown import (
     CodeBlock,
     Heading,
@@ -476,10 +477,47 @@ def tail_lines(body: str, limit: int, hint: str = "") -> list[str]:
     return [f"… +{len(lines) - limit + 1} earlier lines{hint}"] + lines[-(limit - 1):]
 
 
+_rich_wrap = Text.wrap
+
+
+def _wrap(self: Text, console: Console, width: int, **kwargs: Any) -> Lines:
+    """Text.wrap, and on the full screen a mark at the end of each line it wrapped, which a copy joins to the next
+    (rich wraps a line of the text on its own and does not say where it did)."""
+    if not isinstance(console.file, tui.ScreenLog):
+        return _rich_wrap(self, console, width, **kwargs)
+    out = Lines()
+    for piece in self.split(allow_blank=True):
+        lines = list(_rich_wrap(piece, console, width, **kwargs))
+        if len(lines) > 1:
+            source = piece.copy()
+            source.expand_tabs(kwargs.get("tab_size", 8))
+            text, at = source.plain, 0
+            for k, line in enumerate(lines[:-1]):
+                shown, after = line.plain.strip(), lines[k + 1].plain.strip()
+                if not shown or not after:
+                    continue
+                at = text.find(shown, at)
+                end = at + len(shown) if at >= 0 else -1
+                nxt = text.find(after, end) if end >= 0 else -1
+                mark = tui.WRAP_JOIN if nxt == end >= 0 else tui.WRAP_SPACE
+                at = max(nxt, 0)
+                cut = len(line.plain.rstrip())
+                head, tail = line.divide([cut]) if cut < len(line) else (line, Text())
+                head.append(mark)
+                head.append_text(tail)
+                lines[k] = head
+        out.extend(lines)
+    return out
+
+
+Text.wrap = _wrap  # type: ignore[method-assign]
+
+
 def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) -> Text:
     """*body* rendered beside *mark* (before its first line) and *rest* (before the others; blank by default),
     without padding: no trailing spaces, and no blank lines above or below (rich puts them around lists and tables)."""
     rest = rest if rest is not None else Text(" " * mark.cell_len)
+    screen = isinstance(console.file, tui.ScreenLog)
     rows = []
     for line in console.render_lines(body, console.options.update(width=max(console.width - mark.cell_len, 10)), pad=False):
         segs = [seg for seg in line if not seg.control]
@@ -497,6 +535,8 @@ def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) ->
         if i:
             out.append("\n")
         out.append_text(mark if i == 0 else rest)
+        if screen:                         # a copy starts after it: the thread and the › are not the text
+            out.append(tui.TEXT_START)
         for seg in segs:
             out.append(seg.text, seg.style)
     return out
@@ -1634,7 +1674,7 @@ class Interactive:
                 # the conversation stays in the terminal's scrollback, as other coding agents leave it: on the
                 # alternate screen it went with it, and nothing of the session was left to scroll back to or find
                 for line in self.log.lines[-SCROLLBACK_LINES:]:
-                    sys.stdout.write(line.rsplit("\r", 1)[-1] + "\x1b[0m\n")
+                    sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
                 sys.stdout.flush()
                 Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
 
