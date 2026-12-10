@@ -45,7 +45,7 @@ def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_p
     monkeypatch.setattr(
         rt.Agent,
         "submit",
-        lambda self, text, images=None, clear_cancel=True: (seen.setdefault("submitted", text), ("replied", "ok"))[1],
+        lambda self, text, images=None, **_: (seen.setdefault("submitted", text), ("replied", "ok"))[1],
     )
     rc, summary = ui.run_headless(session_dir, console=Console(file=io.StringIO()), message="/greet world")
     assert rc == 0 and summary == "ok"

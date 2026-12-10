@@ -1643,28 +1643,39 @@ class Agent:
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
     def add_user_context(self, text: str) -> None:
-        """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`)."""
-        self.load_transcript_if_edited(when="between turns")
-        self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
-        self.journal("user", text=text, context_only=True)
-        self.save_transcript()
-
-    def submit(self, text: str, images: list[dict[str, Any]] | None = None,
-               clear_cancel: bool = True) -> tuple[str, str]:
-        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text)."""
+        """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
+        Raises SessionBusy while another Freehand process runs a turn of this session."""
+        # Unlocked, this save could land inside another process's turn and replace what that turn had written.
         with self._session_lock():
-            if clear_cancel:
-                self.reset_cancel()
-            self._check_cancel()
             self.sync()
-            self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
-            self.flush_notes()
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-            self.journal("user", text=text, images=len(images or []))
-            self.meta["status"] = "running"
+            self.load_transcript_if_edited(when="between turns")
+            self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
+            self.journal("user", text=text, context_only=True)
             self.save_transcript()
-            status, summary = self.run_turn(interactive=True)
+
+    def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
+               on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
+        text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
+        KeyboardInterrupt goes on to the caller."""
+        with self._session_lock():
+            try:
+                self.sync()                 # first, so that a stop before the turn began tidies the session as it is
+                if clear_cancel:
+                    self.reset_cancel()
+                self._check_cancel()
+                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                self.flush_notes()
+                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.journal("user", text=text, images=len(images or []))
+                self.meta["status"] = "running"
+                self.save_transcript()
+                status, summary = self.run_turn(interactive=True)
+            except (Cancelled, KeyboardInterrupt):
+                # Saved while the lock is still held: once it is free another process may start a turn, and a save
+                # from here after that would put this process's older transcript over that turn's.
+                (on_cancel or self.interrupted)()
+                raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -1673,7 +1684,8 @@ class Agent:
             return status, summary
 
     def interrupted(self) -> None:
-        """The person stopped the turn. Close tool calls left without a result so the transcript stays valid."""
+        """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+        submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")

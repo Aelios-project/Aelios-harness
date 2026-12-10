@@ -688,11 +688,14 @@ class Controller:
             text = self.mcp_refresh + "\n\n" + text
         self.mcp_refresh = None
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
+        kept: dict[str, Any] | None = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
+            nonlocal kept
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
             if kept:
@@ -702,6 +705,10 @@ class Controller:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
             with self.lock:
@@ -831,8 +838,13 @@ class Controller:
                 if self.busy:
                     self.agent.queue_message(shared)
                 else:
-                    self.agent.add_user_context(shared)
-                    self.mine()
+                    try:
+                        self.agent.add_user_context(shared)
+                    except SessionBusy:
+                        # another window runs a turn of this session: its transcript is not this one's to write now
+                        share, self.elsewhere = False, True
+                    else:
+                        self.mine()
         event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
         self.emit(event)
         return event

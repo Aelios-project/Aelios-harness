@@ -1858,7 +1858,12 @@ class Interactive:
         if self.busy:
             self.agent.queue_message(shared)
         else:
-            self.agent.add_user_context(shared)
+            try:
+                self.agent.add_user_context(shared)
+            except SessionBusy:
+                self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
+                                     "this output was not shared.", "warn")
+                return
         later = "at its next step" if self.busy else "with your next message"
         self.renderer.info(Text(f"The model will see this output {later} (!! runs without sharing).", style="dim"))
 
@@ -1990,10 +1995,10 @@ class Interactive:
             text = session.context_block(self.cwd, project=self.trusted()) + text
             self.fresh = False
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # what the person read of a stopped reply is what the model goes on from, as in the browser
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
@@ -2004,6 +2009,11 @@ class Interactive:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
+            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
@@ -3309,6 +3319,17 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
+    tidied: list[bool] = []
+
+    def stopped() -> None:
+        # For a message, submit() runs this while it holds the session lock, so the save cannot land in a turn
+        # another process started on this session after the lock was let go.
+        tidied.append(True)
+        renderer.settle(finished=False)
+        renderer.close_line()
+        agent.interrupted()
+        agent.finish("interrupted", "interrupted by the user")
+
     try:
         if message is None:
             rc = agent.run()
@@ -3326,13 +3347,12 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
-            status, summary = agent.submit(message)       # leaves the session idle, for the next message
+            # leaves the session idle, for the next message
+            status, summary = agent.submit(message, on_cancel=stopped)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except KeyboardInterrupt:
-        renderer.settle(finished=False)
-        renderer.close_line()
-        agent.interrupted()
-        agent.finish("interrupted", "interrupted by the user")
+        if not tidied:
+            stopped()
         return 130, ""
     renderer.settle()
     renderer.close_line()
