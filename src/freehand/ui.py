@@ -3295,7 +3295,12 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
-    workdir = Path(agent.cfg.get("workdir") or Path.cwd())
+    # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
+    try:
+        saved_cfg = json.loads((session_dir / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved_cfg = {}
+    workdir = Path((saved_cfg.get("workdir") if isinstance(saved_cfg, dict) else None) or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,
