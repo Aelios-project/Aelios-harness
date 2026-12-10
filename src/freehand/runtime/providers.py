@@ -71,6 +71,10 @@ class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
 
 
+class StreamStalled(TimeoutError):
+    """The connection stayed alive on keep-alives, but no part of the reply came within the idle limit."""
+
+
 def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
     """(event, data) pairs from a server-sent-events byte stream."""
     event: str | None = None
@@ -166,6 +170,17 @@ def _retry_after(headers: Any) -> float | None:
 def response_timeout(agent: Any) -> float:
     value = agent.cfg.get("stream_idle_timeout_ms")
     return max(0.001, float(300000 if value is None else value) / 1000)
+
+
+# A model can be quiet for minutes while the service shows it is alive: Claude thinking with the thinking text omitted
+# sends nothing but pings until the block is signed, and a long tool argument is held back until it is whole. So a
+# connection with keep-alives gets several times the silent one's limit, enough for any reply, but not forever.
+KEEPALIVE_GRACE = 4
+
+
+def stall_timeout(agent: Any) -> float:
+    """Seconds a stream may carry keep-alives without any part of the reply."""
+    return response_timeout(agent) * KEEPALIVE_GRACE
 
 
 def image_mime(data: bytes) -> str:
@@ -412,14 +427,19 @@ class Responses:
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
+            watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
                 ws.send_json(request)
+                watch.start()
                 while True:
                     try:
                         d = ws.recv_json()
                     except (ws_mod.Closed, OSError) as exc:
+                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                            raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
+                    watch.data()
                     if not isinstance(d, dict):
                         continue
                     kind = str(d.get("type") or "")
@@ -470,6 +490,7 @@ class Responses:
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
             finally:
+                watch.stop()
                 with lock:
                     state["open"] = False
                 agent._steer = None
@@ -538,6 +559,77 @@ class _SocketTracker:
         setter = getattr(self.agent, "_set_abort", None)
         if setter is not None:
             setter(None)
+
+
+_KEEPALIVE_DATA = re.compile(rb'data:\s*\{\s*"type"\s*:\s*"(?:ping|keepalive)"')
+
+
+class _StallWatch:
+    """The idle limit of a stream, counted in reply data rather than in bytes.
+
+    The socket timeout is reset by anything that arrives, and a service (or a proxy in front of it) that has stopped
+    producing a reply can go on sending keep-alives for hours: SSE comments, ping events, WebSocket pings. The call
+    then neither fails nor is retried, and the session waits until the person stops it. data() is called for what
+    belongs to the reply; once none has come for *limit* seconds (stall_timeout) the call's sockets are cut, and
+    what the blocked read then reports becomes the timeout a silent connection would have raised."""
+
+    def __init__(self, tracker: _SocketTracker, limit: float) -> None:
+        self._tracker, self._limit = tracker, limit
+        self._seen = time.monotonic()
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self.fired = False
+
+    def data(self) -> None:
+        self._seen = time.monotonic()
+
+    def lines(self, lines: Any) -> Iterator[bytes]:
+        """The lines of an SSE body, counting as data the `data:` lines of everything but a ping or keepalive event."""
+        for raw in lines:
+            if raw.startswith(b"data:") and not _KEEPALIVE_DATA.match(raw):
+                self.data()
+            yield raw
+        self.ended()
+
+    def ended(self) -> None:
+        """The stream ended without an error: a socket cut here can read as a clean end of the body."""
+        if self.fired:
+            raise self.error()
+
+    def error(self) -> StreamStalled:
+        return StreamStalled(f"only keep-alives and no reply data for {self._limit:g} s")
+
+    def _run(self) -> None:
+        while True:
+            left = self._seen + self._limit - time.monotonic()
+            if left > 0:
+                if self._done.wait(left):
+                    return
+                continue
+            with self._lock:                     # not after the call is over: its sockets are no longer ours to cut
+                if self._done.is_set():
+                    return
+                self.fired = True
+            self._tracker.abort()
+            return
+
+    def start(self) -> _StallWatch:
+        self.data()
+        threading.Thread(target=self._run, name="stream-stall-watch", daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._done.set()
+
+    def __enter__(self) -> _StallWatch:
+        return self.start()
+
+    def __exit__(self, _kind: Any, exc: Any, _tb: Any) -> None:
+        self.stop()
+        # A failure the service reported is kept; anything else after the cut is the cut itself.
+        if self.fired and isinstance(exc, Exception) and not isinstance(exc, (StreamFailure, HTTPStatusError)):
+            raise self.error() from None
 
 
 def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
@@ -624,7 +716,8 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
-                            return read_stream(resp)
+                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                                return read_stream(watch.lines(resp))
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)
@@ -1460,8 +1553,12 @@ class Anthropic:
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
-                        for event in stream:
-                            self.relay(agent, event, kinds)
+                        # The SDK drops ping events and SSE comments, so only reply events reach this loop.
+                        with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                            for event in stream:
+                                watch.data()
+                                self.relay(agent, event, kinds)
+                            watch.ended()
                         msg = stream.get_final_message()
                     finally:
                         agent._resp = None

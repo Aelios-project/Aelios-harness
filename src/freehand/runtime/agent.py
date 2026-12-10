@@ -584,6 +584,8 @@ def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
     if isinstance(exc, StreamInterrupted):
         return "the connection was cut before the reply was finished"
+    if isinstance(exc, _providers.StreamStalled):
+        return f"the service did not answer in time ({exc})"
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return "the service did not answer in time"
     if isinstance(exc, urllib.error.URLError):
