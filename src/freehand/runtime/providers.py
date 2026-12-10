@@ -869,17 +869,22 @@ class Chat:
                                                   "parameters": t["parameters"]}} for t in specs]
 
     @staticmethod
-    def normalize_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Repair known image wrappers on send; the editable transcript keeps the original attachments."""
-        def image(block: Any) -> Any:
-            if not isinstance(block, dict) or block.get("type") not in ("image_url", "input_image", "image"):
+    def normalize_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Repair known content-part wrappers on send; the editable transcript keeps the original attachments
+        and block names."""
+        def part(block: Any) -> Any:
+            if not isinstance(block, dict):
                 return block
-            kind = block["type"]
+            kind = block.get("type")
+            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+            if kind in ("input_text", "output_text") and isinstance(block.get("text"), str):
+                return {"type": "text", "text": block["text"], **cache}
+            if kind not in ("image_url", "input_image", "image"):
+                return block
             raw = block.get("image_url")
             if (kind == "image_url" and isinstance(raw, dict)
                     and isinstance(raw.get("url"), str) and raw["url"]):
                 return block
-            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
             detail = block.get("detail")
             if kind == "image":
                 source = block.get("source")
@@ -899,9 +904,10 @@ class Chat:
                 if detail in ("auto", "low", "high"):
                     url["detail"] = detail
                 return {"type": "image_url", "image_url": url, **cache}
-            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.", **cache}
+            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.",
+                    **cache}
 
-        return [{**m, "content": [image(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
+        return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
     def body(self, agent: Any) -> dict[str, Any]:
@@ -911,7 +917,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_images(agent.items):
+        for it in self.normalize_parts(agent.items):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
