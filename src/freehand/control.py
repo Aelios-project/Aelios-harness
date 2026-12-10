@@ -353,7 +353,7 @@ class Controller:
         in the browser signs in, and a service of its own address that needs no key is not "not signed in"."""
         text = ui.plan_text(self.agent)
         if session.credentials_problem(self.agent.cfg) is None and (text.startswith("Not signed in")
-                                                                     or text.endswith("no API key")):
+                                                                     or text.endswith(("no API key", ui.NAME_A_KEY))):
             return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
         return (text.replace("/login, or set", "sign in under Settings, or set")
                 .replace("no key: freehand login anthropic", "no key: add one under Settings"))

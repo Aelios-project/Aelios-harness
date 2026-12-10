@@ -1537,8 +1537,9 @@ class Anthropic:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
         if not token:
-            raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
-                                                             f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
+            env = key_env(agent.cfg, self)
+            need = f"set {env}" if env else 'name the variable that holds the key for this address ("api_key_env")'
+            raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message": need}}))
         client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
                                   timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
         params = self.params(agent)
@@ -1896,6 +1897,17 @@ def get(name: str | None) -> Any:
         return PROVIDERS[name or RESPONSES]()
     except KeyError:
         raise ValueError(f"unknown provider {name!r}; choose one of {', '.join(PROVIDERS)}") from None
+
+
+def key_env(cfg: dict[str, Any], provider: Any) -> str | None:
+    """The variable that holds the API key of a session with this config. One the config names is used as named. The
+    provider's own (OPENAI_API_KEY, ANTHROPIC_API_KEY) stands in only at the provider's own address: that key is
+    that service's, and an address set for another service must name the key it is to be sent."""
+    named = cfg.get("api_key_env")
+    if named:
+        return str(named)
+    own = str(provider.api_base or "").rstrip("/")
+    return provider.api_key_env if own and str(cfg.get("api_base") or own).rstrip("/") == own else None
 
 
 def api_key(env_name: str | None) -> str | None:

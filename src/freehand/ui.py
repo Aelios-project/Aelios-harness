@@ -255,6 +255,9 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     return "OpenAI API"
 
 
+NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another address that is sent no key
+
+
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
@@ -263,9 +266,12 @@ def plan_text(agent: Agent) -> str:
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
     own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
+    # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
+    unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
     if provider == "anthropic":
         key = key_text(env)
-        return f"Anthropic API{via} · {key}" if key else "Anthropic API · no key: freehand login anthropic"
+        return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
+                else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -277,7 +283,7 @@ def plan_text(agent: Agent) -> str:
         return f"Using {key_text(env)}{via}"
     if kind == "api_key":
         return f"Using an API key{via}"
-    return "Not signed in: /login, or set OPENAI_API_KEY"
+    return unnamed[0].upper() + unnamed[1:] if unnamed else "Not signed in: /login, or set OPENAI_API_KEY"
 
 
 def user_item_text(item: Any) -> str:

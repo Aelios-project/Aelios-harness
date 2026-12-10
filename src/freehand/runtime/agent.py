@@ -909,6 +909,9 @@ class Agent:
             return
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        if not data.get("api_key_env"):
+            # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
+            cfg["api_key_env"] = None
         self.cfg = cfg
 
     def load_prompt(self) -> None:
@@ -1102,7 +1105,7 @@ class Agent:
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
-            key = _providers.api_key(self.cfg.get("api_key_env") or self.provider.api_key_env)
+            key = _providers.api_key(_providers.key_env(self.cfg, self.provider))
             if key:
                 return key, "api_key"
         return None, "none"
@@ -1217,7 +1220,7 @@ class Agent:
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
         chatgpt = self.meta.get("auth") == "chatgpt"
-        env = self.cfg.get("api_key_env") or self.provider.api_key_env
+        env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
         if status == 0:
@@ -1225,6 +1228,10 @@ class Agent:
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
+            if not chatgpt and not env:
+                # nothing was sent to refuse: the provider's own key stays with the provider's own address
+                return (f"{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that "
+                        'holds the key for this address with --api-key-env (or "api_key_env" in config.json).')
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"

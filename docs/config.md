@@ -30,7 +30,7 @@ replaced by defaults and never written over.
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
-| `api_key_env` | a variable name | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | which key signs requests (see below) |
+| `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
@@ -338,6 +338,11 @@ A key is looked up by the name in `api_key_env`: first in the environment, then 
 `freehand login openai`, `freehand login anthropic` or `freehand login --key-env NAME`. A saved key sits in
 `auth.json`, which only your account can read; a key in the environment is passed on to every command the model
 runs (unless `shell_environment_policy` leaves it out). `freehand status` shows which credentials are there without showing them.
+
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are sent only to OpenAI's and Anthropic's own addresses. With an `api_base`
+of your own (a gateway, a proxy, a local server, any `openai-chat` service) no key is sent unless `api_key_env`
+names one, so a key is never handed to a service it was not issued for. To send the OpenAI key through a proxy of
+yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
 
 ### Commands, trust and hooks
 
