@@ -205,3 +205,34 @@ def test_find_reveals_matches_inside_both_scroll_areas(page):
       const outer = log.getBoundingClientRect();
       return [output, work, outer].every(b => r.top >= b.top && r.bottom <= b.bottom);
     })()""")
+
+
+def test_reading_a_long_conversation_back_lays_it_out_once_not_per_message(page):
+    events = history(40)
+    stats = page.eval("""(() => {
+      drawHistory([]);
+      let heights = 0, selections = 0, focuses = 0;
+      const height = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+      const active = Object.getOwnPropertyDescriptor(Document.prototype, "activeElement");
+      const pick = window.getSelection;
+      Object.defineProperty(Element.prototype, "scrollHeight", {configurable: true, get() {
+        heights += 1;
+        return height.get.call(this);
+      }});
+      Object.defineProperty(Document.prototype, "activeElement", {configurable: true, get() {
+        focuses += 1;
+        return active.get.call(this);
+      }});
+      window.getSelection = function () { selections += 1; return pick.call(window); };
+      try { drawHistory(EVENTS); } finally {
+        Object.defineProperty(Element.prototype, "scrollHeight", height);
+        Object.defineProperty(Document.prototype, "activeElement", active);
+        window.getSelection = pick;
+      }
+      return {heights, selections, focuses};
+    })()""".replace("EVENTS", json.dumps(events)))
+    assert page.eval("document.querySelectorAll('#log .you').length") == 40
+    assert page.eval("document.querySelectorAll('#log .say').length") == 40
+    # Reading history back is not streaming: laying the growing page out after each message is quadratic in its
+    # length. Selection and focus are interactive state, and asking for them flushes that layout too.
+    assert stats["heights"] < 12 and stats["selections"] < 4 and stats["focuses"] < 4, stats
