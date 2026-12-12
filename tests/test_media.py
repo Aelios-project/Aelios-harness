@@ -519,8 +519,8 @@ def test_responses_image_parts_keep_detail_but_chat_omits_default(tmp_path):
     assert result["output"][1] == {"type": "input_image", "image_url": url, "detail": "auto"}
 
     items = [{"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": "auto"}]}]
-    assert providers.Chat.normalize_images(items)[0]["content"][0] == {
+    assert providers.Chat.normalize_parts(items)[0]["content"][0] == {
         "type": "image_url", "image_url": {"url": url}}
     high = [{"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": "high"}]}]
-    assert providers.Chat.normalize_images(high)[0]["content"][0] == {
+    assert providers.Chat.normalize_parts(high)[0]["content"][0] == {
         "type": "image_url", "image_url": {"url": url, "detail": "high"}}
