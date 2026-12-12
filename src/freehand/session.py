@@ -47,7 +47,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff", "progress_updates",
-                 "next_question", "memory", "grep", "web",
+                 "next_question", "memory", "grep", "web", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -397,7 +397,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
-    env = str(cfg.get("api_key_env") or prov.api_key_env)
+    env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
         return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
@@ -564,7 +564,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto", "harness_tools": True,
-                              "api_key_env": prov.api_key_env, "retry_budget_s": RETRY_BUDGET_S}
+                              "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
     same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
@@ -615,6 +615,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         else:
             config["project_scope"] = "global"
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    # Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
 
 
@@ -1158,11 +1160,14 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
 
 def own_command() -> str:
     """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory)."""
+    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
+    bundled CLI is the program itself, not a Python that takes `-m`."""
     import shlex
     import shutil
     import sys
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
+    if getattr(sys, "frozen", False):
+        return shlex.quote(sys.executable)
     return f"{shlex.quote(sys.executable)} -m freehand"
