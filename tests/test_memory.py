@@ -200,6 +200,94 @@ def test_trigram_bm25_keyword_weight_and_short_literal_search(tmp_path):
     store.close()
 
 
+def test_short_keyword_ranking_precedes_candidate_limit(tmp_path):
+    store = make_store(tmp_path)
+    old, new = "2025-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"
+    exact = store.create_entry({"name": "睡前约定", "content": "早点休息", "keywords": ["晚安"],
+                                "scope": "project:a"})
+    quoted = store.create_entry({"name": "术语", "keywords": ['"']})
+    store.conn.executemany("UPDATE entries SET created_at = ?, updated_at = ? WHERE id = ?",
+                           [(old, old, entry["id"]) for entry in (exact, quoted)])
+    store.conn.executemany(
+        "INSERT INTO entries(id,content,keywords,enabled,scope,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        [(f"{kind}-{index}", content, keywords, enabled, scope, new, new)
+         for index in range(120)
+         for kind, content, keywords, enabled, scope in (
+             ("body", "日记里写了晚安", '["日记"]', 1, "global"),
+             ("disabled", "禁用", '["晚安"]', 0, "project:a"),
+             ("other", "其他项目", '["晚安"]', 1, "project:b"),
+         )])
+    store.conn.commit()
+    for limit in (1, 10, 20):
+        hits = store.search_entries("晚安", limit=limit, scope="project:a")
+        assert hits[0]["entry"]["id"] == exact["id"]
+        assert all(hit["entry"]["enabled"] and hit["entry"]["scope"] != "project:b" for hit in hits)
+    assert store.search_entries('["晚安"]', scope="project:a") == []
+    assert store.search_entries('"', limit=1, scope="project:a")[0]["entry"]["id"] == quoted["id"]
+    escaped = store.create_entry({"name": "标点", "content": "% _ !", "keywords": ["%_!"]})
+    store.create_entry({"name": "只命中部分条件", "content": "% !"})
+    assert [hit["entry"]["id"] for hit in store.search_entries("% _ !")] == [escaped["id"]]
+    assert store.search_entries("%_!")[0]["entry"]["id"] == escaped["id"]
+    store.close()
+
+
+def test_match_preview_uses_original_text_with_a_unicode_budget():
+    preview = memory.build_recall_preview
+    quote = "我难过的时候，先听我说完，别急着给建议。"
+    filler = "今天的记录。" * 45
+    opening, ending = quote + filler, filler + quote
+    assert preview(opening, "难过", "match") == opening[:159] + "…"
+    assert preview(ending, "先听我说完", "match") == "…" + ending[-159:]
+    assert preview(ending, "关键词", "match") == ending[:160]
+    assert preview(ending, "先听我说完") == ending[:160]
+    assert preview(quote, "难过", "match") == quote
+
+    middle = "🔧" * 180 + "İstanbul 👩‍👧 和 NightLIGHT" + "月" * 180
+    result = preview(middle, "i\u0307stanbul nightlight", "match")
+    assert "İstanbul 👩‍👧 和 NightLIGHT" in result
+    assert len(result) == 160 and result.startswith("…") and result.endswith("…")
+    assert result[1:-1] in middle
+
+
+def test_match_preview_prioritizes_shared_windows_then_longer_and_earlier_matches():
+    preview = memory.build_recall_preview
+    gap = "。" * 200
+    body = f"晚安{gap}先听我说完{gap}晚安和先听我说完{gap}"
+    assert "晚安和先听我说完" in preview(body, "晚安 先听我说完", "match")
+    far_apart = f"晚安{gap}先听我说完{gap}先听我说完第二次"
+    result = preview(far_apart, "晚安 先听我说完", "match")
+    assert "先听我说完" in result and "第二次" not in result and "晚安" not in result
+    assert preview(far_apart, "标题词 先听我说完", "match") == result
+
+
+def test_archived_ids_locate_a_message_with_ordered_same_conversation_context(tmp_path):
+    store = make_store(tmp_path)
+
+    def archive(conversation_id):
+        return store.log_conversation([
+            {"role": "user", "content": "先听我说完。" if index == 12 else f"{conversation_id} {index}",
+             "timestamp": f"2026-01-01T00:00:{24 - index:02d}Z"}
+            for index in range(25)
+        ], conversation_id=conversation_id)["messageIds"]
+
+    first, second = archive("first"), archive("second")
+    target = first[12]
+    assert target != second[12]
+    result = store.get_chat("chat:" + target)
+    assert result["message"]["id"] == target and result["message"]["content"] == "先听我说完。"
+    assert [message["id"] for message in result["context"]] == first[10:15]
+    assert {message["conversationId"] for message in result["context"]} == {"first"}
+    assert [message["id"] for message in result["context"] if message.get("hit")] == [target]
+    for size in (0, -2):
+        assert store.get_chat(target, context_size=size)["context"] == [{**result["message"], "hit": True}]
+    assert [message["id"] for message in store.get_chat(target, context_size=15)["context"]] == first[2:23]
+    assert store.get_chat("msg_" + "0" * 40) is None
+    for invalid in ("file:core.md", "https://example.test/chat", "/vault/core.md", "../core.md", "chat:"):
+        with pytest.raises(ValueError, match="Invalid message_id"):
+            store.get_chat(invalid)
+    store.close()
+
+
 def test_chat_archive_dehydrates_dedupes_and_searches_with_context(tmp_path):
     store = make_store(tmp_path)
     messages = [
