@@ -30,8 +30,8 @@ def test_memory_defaults_are_opt_in_for_runtime_and_enabled_for_real_sessions(tm
     assert [spec["name"] for spec in tool_specs("someone", harness_tools=True)] == [
         "bash", "job", "read_image", "edit"]
     assert [spec["name"] for spec in tool_specs("someone", harness_tools=True, memory_tools=True)] == [
-        "bash", "job", "read_image", "edit", "list_entries", "recall", "get_entry", "search_chat", "write_entry",
-        "edit_entry", "edit_core"]
+        "bash", "job", "read_image", "edit", "list_entries", "recall", "get_entry", "search_chat", "get_chat",
+        "write_entry", "edit_entry", "edit_core"]
     assert [spec["name"] for spec in memory.tool_specs()] == list(memory.TOOL_NAMES)
 
 
@@ -49,7 +49,7 @@ def test_actual_session_agent_exposes_memory_tools_and_native_calls(tmp_path, mo
         agent.log_to_stderr = False
         agent.start()
         agent.credentials = lambda force_refresh=False: (None, "none")
-        assert [spec["name"] for spec in agent.tools][-7:] == list(memory.TOOL_NAMES)
+        assert [spec["name"] for spec in agent.tools][-len(memory.TOOL_NAMES):] == list(memory.TOOL_NAMES)
         made = json.loads(agent.tool_memory("write_entry", {
             "name": "部署约定", "content": "使用 uv run pytest", "keywords": ["部署", "pytest"],
             "scope": "project:demo", "refs": ["file:pyproject.toml:1"],
@@ -146,7 +146,7 @@ def test_global_scope_fallback_and_tools_are_absent_when_memory_is_disabled(tmp_
     agent = Agent(h)
     agent.load_config()
     assert agent._memory_scope() == "global"
-    assert [spec["name"] for spec in agent.tools][-7:] == list(memory.TOOL_NAMES)
+    assert [spec["name"] for spec in agent.tools][-len(memory.TOOL_NAMES):] == list(memory.TOOL_NAMES)
     h2 = make_session(tmp_path / "two", "http://127.0.0.1:1", harness_tools=True)
     plain = Agent(h2)
     plain.load_config()
@@ -167,6 +167,52 @@ def make_scoped_agent(tmp_path, monkeypatch, scope="project:demo"):
     agent.start()
     agent.credentials = lambda force_refresh=False: (None, "none")
     return srv, agent
+
+
+def test_native_recall_preview_and_archive_reference_chain(tmp_path, monkeypatch):
+    srv, agent = make_scoped_agent(tmp_path, monkeypatch)
+    try:
+        quote = "我难过的时候，先听我说完，别急着给建议。"
+        content = "今天的记录。" * 45 + quote
+        messages = [{"role": "assistant", "content": "前一句"}, {"role": "user", "content": quote},
+                    {"role": "assistant", "content": "后一句"}]
+        store = agent.memory_store()
+        ids = store.log_conversation(messages, conversation_id="first")["messageIds"]
+        store.log_conversation(messages, conversation_id="second")
+        ref = "chat:" + ids[1]
+
+        def call(tool, **args):
+            return json.loads(agent.tool_memory(tool, args))["data"]
+
+        entry = call("write_entry", name="相处偏好", content=content, keywords=["安慰"], refs=[ref])["entry"]
+        for query in ("先听我说完", "安慰 先听我说完"):
+            result = call("recall", query=query, compact=True, preview_mode="match")["entries"][0]
+            assert result["id"] == entry["id"] and result["refs"] == [ref]
+            assert quote in result["preview"] and len(result["preview"]) == 160 and "content" not in result
+        for query in ("安慰", "相处偏好"):
+            result = call("recall", query=query, compact=True, preview_mode="match")["entries"][0]
+            assert result["preview"] == content[:160]
+        assert call("recall", query="先听我说完", compact=True)["entries"][0]["preview"] == content[:160]
+        full = call("recall", query="安慰", preview_mode="match")["entries"][0]
+        assert full["content"] == content and "preview" not in full
+        with pytest.raises(ValueError, match="preview_mode"):
+            call("recall", query="安慰", compact=True, preview_mode="invalid")
+
+        reference, = call("get_entry", id=entry["id"])["entry"]["refs"]
+        assert reference == ref
+        archive = call("get_chat", message_id=reference, context_size=2)
+        assert archive["message"]["id"] == ids[1] and archive["message"]["content"] == quote
+        assert [message["id"] for message in archive["context"]] == ids
+        assert [message.get("hit") for message in archive["context"]] == [None, True, None]
+        target = call("get_chat", message_id=ids[1], context_size=0)
+        assert target["context"] == [{**archive["message"], "hit": True}]
+        with pytest.raises(ValueError, match="Chat message not found"):
+            call("get_chat", message_id="msg_" + "0" * 40)
+        for reference in ("file:core.md", "https://example.test/chat"):
+            with pytest.raises(ValueError, match="Invalid message_id"):
+                call("get_chat", message_id=reference)
+    finally:
+        srv.close()
 
 
 def test_model_tools_are_confined_to_the_session_scope(tmp_path, monkeypatch):

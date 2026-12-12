@@ -202,7 +202,8 @@ def test_session_mcp_stdio_is_real_private_and_literal(peers, tmp_path, monkeypa
         assert "\n- host\n" in initial and "FAKE_TOKEN" not in initial
         assert [t["name"] for t in srv.requests[0]["tools"]] == [   # native tools only, no MCP tool
             "bash", "job", "read_image", "edit", "grep", "web_fetch", "web_search",
-            "list_entries", "recall", "get_entry", "search_chat", "write_entry", "edit_entry", "edit_core"]
+            "list_entries", "recall", "get_entry", "search_chat", "get_chat",
+            "write_entry", "edit_entry", "edit_core"]
         directory = session.sessions_dir() / sid
         assert "FAKE_TOKEN" not in (directory / "config.json").read_text()
         assert "FAKE_TOKEN" not in (directory / ".state/acp-mcp.json").read_text()

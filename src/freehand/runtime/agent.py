@@ -557,7 +557,7 @@ REQUIRED_ARGS = {"bash": ("command",), "read_image": ("path_or_key",),
                  "edit": ("path", "old_string", "new_string"), "grep": ("pattern",),
                  "web_fetch": ("url",), "web_search": ("query",),
                  "recall": ("query",), "get_entry": ("id",), "search_chat": ("query",),
-                 "edit_entry": ("id",)}
+                 "get_chat": ("message_id",), "edit_entry": ("id",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"

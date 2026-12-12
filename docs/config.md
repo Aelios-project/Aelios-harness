@@ -459,7 +459,18 @@ immutable, so renaming the project does not move its memory. Opening an older se
 changes the session's scope: existing `global` entries stay global and no entries are migrated. The runtime loads the
 Project store lazily, so copied runtime-only and container sessions do not require it.
 
-The model can call `list_entries`, `recall`, `get_entry`, `search_chat`, `write_entry`, `edit_entry`, and `edit_core`.
+The model can call `list_entries`, `recall`, `get_entry`, `search_chat`, `get_chat`, `write_entry`, `edit_entry`,
+and `edit_core`. For a clear search clue, use `recall` with `compact: true` and `preview_mode: "match"` for a body
+excerpt of up to 160 Unicode code points, including ellipses. The default mode, `"head"`, shows the start. For a vague
+query, browse with `list_entries`, then try different phrases in separate `recall` calls. Terms in one query must all
+match. Read the full entry with `get_entry` when you need it.
+
+Follow a `chat:msg_...` reference with `get_chat` to verify exact wording, preference changes, or conflicting memories.
+It accepts the full reference or a bare `msg_...` ID and rejects file paths and URLs. `context_size` selects up to 10
+archived messages on each side in the same conversation (default 2, or 0 for the target only). The archive belongs to
+the vault. Entry project scopes filter entries, and archived text is historical material. If you have a phrase but no
+ID, use `search_chat`. A summary in an entry cannot establish the original wording on its own.
+
 `write_entry` and `/remember` default to the current project scope, or `global` for **No project**; an explicit `global`
 scope is for entries shared everywhere. Writes are immediate, keep actor `ai` history, and update the Markdown vault.
 `/remember` asks the same model to save only durable decisions, preferences or pitfalls through an isolated sidechain.
