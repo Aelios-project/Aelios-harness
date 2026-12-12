@@ -392,7 +392,7 @@ class Workbench:
         if target == "core":
             content = data.get("content")
             require(isinstance(content, str), "Core content must be text.")
-            store.edit_core(content=content, actor="user", reason="workbench edit")
+            store.edit_core(content=content, actor="user", reason="workbench edit", redact=False)
             return {"ok": True}
         if target == "instructions":
             require(record is not None, "This conversation does not belong to a project.", 409)
@@ -411,14 +411,14 @@ class Workbench:
                 if "scope" in patch:
                     require(patch.get("scope") in ("global", scope),
                             "An entry must use global or this project's scope.")
-                entry = store.update_entry(str(entry_id), patch, actor="user")
+                entry = store.update_entry(str(entry_id), patch, actor="user", redact=False)
             else:
                 require(isinstance(patch.get("name"), str) and patch["name"].strip(),
                         "An entry needs a title.")
                 patch.setdefault("scope", scope)
                 require(patch.get("scope") in ("global", scope),
                         "An entry must use global or this project's scope.")
-                entry = store.create_entry(patch, actor="user")
+                entry = store.create_entry(patch, actor="user", redact=False)
             return {"ok": True, "id": entry["id"], "path": store.entry_file_path(entry)}
         if target == "knowledge":
             require(record is not None, "This conversation does not belong to a project.", 409)
