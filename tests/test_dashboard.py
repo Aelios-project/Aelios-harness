@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import subprocess
 import time
 import zlib
+from pathlib import Path
 
 from freehand import dashboard, session
 from freehand.runtime import auth, jobs, media
@@ -133,6 +135,24 @@ def test_pictures_are_listed_and_served_as_images_only(client):
     assert "sandbox" in headers["Content-Security-Policy"]
     assert client.request("/api/media/" + "0" * 32)[0] == 404
     assert client.request("/api/media/not-a-key")[0] == 404
+    assert client.request(f"/api/media/{meta['key']}", token=False)[0] == 403
+
+
+def test_overview_pictures_are_fetched_with_the_auth_header_not_linked(client):
+    # The page signs in with an Authorization header (#286), which <img src> and window.open cannot send, and
+    # /api/media takes no ticket: the overview fetches the bytes and shows them from a blob: URL.
+    source = (Path(__file__).resolve().parents[1] / "src/freehand/web/overview.js").read_text()
+    assert not re.search(r"\.src\s*=\s*`/api/media", source)
+    assert not re.search(r"window\.open\([^)]*/api/media", source)
+    assert "fetchBlob(`/api/media/" in source and "URL.revokeObjectURL" in source
+    meta = media.MediaStore(auth.home() / "media").put(png(), "shot.png")
+    headers, body = client.raw(f"/api/media/{meta['key']}")     # what fetchBlob sends: the Authorization header
+    assert body == png() and headers["Content-Type"] == "image/png"
+    # Not opened up for the picture's sake: no header, or a session's asset ticket, is still refused.
+    sid = create(client)
+    status, data = client.request(f"/api/ticket?scope=/api/sessions/{sid}/")
+    assert status == 200, data
+    assert client.request(f"/api/media/{meta['key']}?ticket={data['ticket']}", token=False)[0] == 403
     assert client.request(f"/api/media/{meta['key']}", token=False)[0] == 403
 
 

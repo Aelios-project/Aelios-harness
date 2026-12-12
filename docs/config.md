@@ -467,7 +467,10 @@ match. Read the full entry with `get_entry` when you need it.
 
 Follow a `chat:msg_...` reference with `get_chat` to verify exact wording, preference changes, or conflicting memories.
 It accepts the full reference or a bare `msg_...` ID and rejects file paths and URLs. `context_size` selects up to 10
-archived messages on each side in the same conversation (default 2, or 0 for the target only). The archive belongs to
+archived messages on each side in the same conversation (default 2, or 0 for the target only). The target's text is
+returned once, in `message`, up to 20,000 characters; a longer one is cut in the middle with a
+`[… N characters omitted …]` marker and `truncated`/`contentLength` fields. Each neighbor in `context` shows at most
+400 characters, cut the same way, and the target's place among them carries no text. The archive belongs to
 the vault. Entry project scopes filter entries, and archived text is historical material. If you have a phrase but no
 ID, use `search_chat`. A summary in an entry cannot establish the original wording on its own.
 

@@ -317,17 +317,59 @@
       `本机保存 ${p.count} 张 · 发给模型的副本长边不超过 ${p.max_edge}px`)));
     return box;
   }
+  // /api/media needs the Authorization header, which <img src> and window.open cannot send: the picture is fetched
+  // with it and shown from a blob: URL, revoked as soon as the picture is decoded or its preview closes.
+  const pictureURL = async (key) => URL.createObjectURL(await fetchBlob(`/api/media/${encodeURIComponent(key)}`));
+  const loadThumb = async (img, key) => {
+    let url = "";
+    try {
+      url = await pictureURL(key);
+    } catch {
+      return;                                                    // the alt text stays, as for a missing picture
+    }
+    const free = () => URL.revokeObjectURL(url);
+    img.addEventListener("load", free, { once: true });
+    img.addEventListener("error", free, { once: true });
+    img.src = url;
+  };
+  const waiting = new Set();
+  const seen = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      seen.unobserve(entry.target);
+      waiting.delete(entry.target);
+      void loadThumb(entry.target, entry.target.dataset.key);
+    }
+  }) : null;
+  const watch = (img) => { waiting.add(img); seen.observe(img); };
+  const forgetDetached = () => {
+    // A redrawn overview drops its old thumbnails before they were seen; stop watching those.
+    for (const old of waiting) if (!old.isConnected) { seen.unobserve(old); waiting.delete(old); }
+  };
+  const openPicture = async (pic) => {
+    let url = "";
+    try {
+      url = await pictureURL(pic.key);
+      // In the page, not window.open: the desktop shell refuses to open blob: windows.
+      await showPicture(url, pic.name || pic.key);
+    } catch (err) {
+      notice(err.message);
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+  };
   function thumbs(items, cls) {
+    if (seen) forgetDetached();
     const grid = el("div", cls);
     for (const pic of items) {
       const b = el("button"), img = el("img");
       b.type = "button";
-      img.src = `/api/media/${pic.key}`;
+      img.dataset.key = pic.key;
+      if (seen) watch(img); else void loadThumb(img, pic.key);   // thumbnails load lazily
       img.alt = pic.name || "";
-      img.loading = "lazy";
       b.title = `${pic.name || pic.key} · ${pic.width}×${pic.height}`;
       b.append(img, el("span", "size", `${pic.width}×${pic.height}`));
-      b.addEventListener("click", () => window.open(`/api/media/${pic.key}`, "_blank", "noopener"));
+      b.addEventListener("click", () => { void openPicture(pic); });
       if (cls === "pic-grid") {
         const fig = el("figure");
         fig.append(b, el("figcaption", "", pic.name || pic.key));

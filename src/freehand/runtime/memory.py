@@ -48,6 +48,10 @@ TOOL_NAMES = ("list_entries", "recall", "get_entry", "search_chat", "get_chat",
 REMEMBER_TOOL_NAMES = ("list_entries", "get_entry", "write_entry", "edit_entry", "edit_core")
 MEMORY_MARKER = "<aelios-memory>"
 DEFAULT_PREVIEW_LENGTH = 160
+# get_chat goes straight into the model's context and tool_memory does not truncate: an archived message may hold
+# 150,000 characters, so the target is capped and its neighbors are only a glimpse of where it sits.
+GET_CHAT_MESSAGE_MAX_CHARS = 20_000
+GET_CHAT_CONTEXT_MAX_CHARS = 400
 
 _SCHEMA_0001 = """
 CREATE TABLE IF NOT EXISTS core_document (
@@ -1151,10 +1155,16 @@ class MemoryStore:
         tiers.extend([f"WHEN {has_keywords} AND {any_term} THEN 2", f"WHEN ({any_name}) THEN 3"])
         params.extend([*patterns, *patterns, max(limit * 8, 100)])
         # Rank keyword elements before applying the bounded candidate limit.
-        sql = (f"SELECT {ENTRY_COLUMNS} FROM entries WHERE " + " AND ".join(filters) +
-               " ORDER BY CASE " + " ".join(tiers) + " ELSE 4 END, priority ASC, updated_at DESC, id ASC LIMIT ?")
-        with self._lock:
-            rows = self.conn.execute(sql, params).fetchall()
+        where = f"SELECT {ENTRY_COLUMNS} FROM entries WHERE " + " AND ".join(filters)
+        sql = where + " ORDER BY CASE " + " ".join(tiers) + " ELSE 4 END, priority ASC, updated_at DESC, id ASC LIMIT ?"
+        try:
+            with self._lock:
+                rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            # An SQLite built without JSON1 (json_valid/json_each) still finds entries, without the keyword ranking.
+            plain = [pattern for pattern in patterns for _ in range(3)] + [*scope_params, max(limit * 8, 100)]
+            with self._lock:
+                rows = self.conn.execute(where + " ORDER BY updated_at DESC, id ASC LIMIT ?", plain).fetchall()
         found = []
         for row in rows:
             entry = _row_entry(row)
@@ -1496,7 +1506,14 @@ class MemoryStore:
         if message is None:
             return None
         size = _clamp_int(context_size, 2, 0, 10)
-        return {"message": message, "context": self._around(message, size)}
+        context = []
+        for item in self._around(message, size):
+            if item.get("hit"):
+                # The target's text is in "message"; here it only marks the position.
+                context.append({key: value for key, value in item.items() if key != "content"})
+            else:
+                context.append(_clipped_chat(item, GET_CHAT_CONTEXT_MAX_CHARS))
+        return {"message": _clipped_chat(message, GET_CHAT_MESSAGE_MAX_CHARS), "context": context}
 
     getChat = get_chat
 
@@ -1697,6 +1714,18 @@ def _entry_reference(entry: dict[str, Any], store: MemoryStore | None = None) ->
     if store is not None:
         result["file"] = store.vault.entry_file_path(entry)
     return result
+
+
+def _clipped_chat(message: dict[str, Any], limit: int) -> dict[str, Any]:
+    """The message with its content cut in the middle to *limit* characters, saying how many were left out."""
+    content = str(message.get("content") or "")
+    if len(content) <= limit:
+        return dict(message)
+    omitted = len(content) - limit
+    marker = f"\n[… {omitted} characters omitted …]\n"
+    head = (limit + 1) // 2
+    return {**message, "content": content[:head] + marker + content[len(content) - (limit - head):],
+            "truncated": omitted, "contentLength": len(content)}
 
 
 def normalize_chat_message_id(raw_id: str) -> str:
