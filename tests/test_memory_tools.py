@@ -205,7 +205,8 @@ def test_native_recall_preview_and_archive_reference_chain(tmp_path, monkeypatch
         assert [message["id"] for message in archive["context"]] == ids
         assert [message.get("hit") for message in archive["context"]] == [None, True, None]
         target = call("get_chat", message_id=ids[1], context_size=0)
-        assert target["context"] == [{**archive["message"], "hit": True}]
+        assert target["context"] == [{**{k: v for k, v in archive["message"].items() if k != "content"}, "hit": True}]
+        assert "content" not in archive["context"][1] and archive["context"][0]["content"] == "前一句"
         with pytest.raises(ValueError, match="Chat message not found"):
             call("get_chat", message_id="msg_" + "0" * 40)
         for reference in ("file:core.md", "https://example.test/chat"):

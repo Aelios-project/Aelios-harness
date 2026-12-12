@@ -231,6 +231,39 @@ def test_short_keyword_ranking_precedes_candidate_limit(tmp_path):
     store.close()
 
 
+def test_short_keyword_search_still_works_without_sqlite_json1(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    old, new = "2025-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"
+    tagged = store.create_entry({"name": "睡前约定", "content": "早点休息", "keywords": ["晚安"]})
+    body = store.create_entry({"name": "日记", "content": "日记里写了晚安", "keywords": ["日记"]})
+    store.create_entry({"name": "无关", "content": "别的事"})
+    store.conn.executemany("UPDATE entries SET updated_at = ? WHERE id = ?",
+                           [(old, tagged["id"]), (new, body["id"])])
+    store.conn.commit()
+    assert [hit["entry"]["id"] for hit in store.search_entries("晚安")][0] == tagged["id"]
+
+    real = store.conn
+
+    class NoJson1:
+        """An SQLite built without JSON1: the ranking query fails the way it would there."""
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def execute(self, sql, *args):
+            if "json_valid" in sql or "json_each" in sql:
+                raise sqlite3.OperationalError("no such function: json_valid")
+            return real.execute(sql, *args)
+
+    monkeypatch.setattr(store, "conn", NoJson1())
+    hits = store.search_entries("晚安")
+    assert {hit["entry"]["id"] for hit in hits} == {tagged["id"], body["id"]}
+    assert hits[0]["entry"]["id"] == tagged["id"]           # the keyword match still ranks first in Python
+    recalled = store.recall("晚安", compact=True, preview_mode="match")["entries"]
+    assert {entry["id"] for entry in recalled} == {tagged["id"], body["id"]}
+    monkeypatch.undo()
+    store.close()
+
+
 def test_match_preview_uses_original_text_with_a_unicode_budget():
     preview = memory.build_recall_preview
     quote = "我难过的时候，先听我说完，别急着给建议。"
@@ -279,12 +312,47 @@ def test_archived_ids_locate_a_message_with_ordered_same_conversation_context(tm
     assert {message["conversationId"] for message in result["context"]} == {"first"}
     assert [message["id"] for message in result["context"] if message.get("hit")] == [target]
     for size in (0, -2):
-        assert store.get_chat(target, context_size=size)["context"] == [{**result["message"], "hit": True}]
+        only = {key: value for key, value in result["message"].items() if key != "content"}
+        assert store.get_chat(target, context_size=size)["context"] == [{**only, "hit": True}]
     assert [message["id"] for message in store.get_chat(target, context_size=15)["context"]] == first[2:23]
     assert store.get_chat("msg_" + "0" * 40) is None
     for invalid in ("file:core.md", "https://example.test/chat", "/vault/core.md", "../core.md", "chat:"):
         with pytest.raises(ValueError, match="Invalid message_id"):
             store.get_chat(invalid)
+    store.close()
+
+
+def test_get_chat_caps_the_target_clips_neighbors_and_sends_the_target_once(tmp_path):
+    store = make_store(tmp_path)
+    limit, glimpse = memory.GET_CHAT_MESSAGE_MAX_CHARS, memory.GET_CHAT_CONTEXT_MAX_CHARS
+    long_target = "开头" + "中" * (limit + 5000) + "结尾"
+    neighbor = "前" + "邻" * (glimpse * 3) + "后"
+    short = "短消息"
+    ids = store.log_conversation([
+        {"role": "user", "content": neighbor, "timestamp": "2026-01-01T00:00:01Z"},
+        {"role": "assistant", "content": long_target, "timestamp": "2026-01-01T00:00:02Z"},
+        {"role": "user", "content": short, "timestamp": "2026-01-01T00:00:03Z"},
+    ], conversation_id="long")["messageIds"]
+
+    result = store.get_chat(ids[1], context_size=2)
+    message = result["message"]
+    omitted = len(long_target) - limit
+    assert message["truncated"] == omitted and message["contentLength"] == len(long_target)
+    assert message["content"].startswith("开头") and message["content"].endswith("结尾")
+    assert f"[… {omitted} characters omitted …]" in message["content"]
+    assert len(message["content"].replace(f"\n[… {omitted} characters omitted …]\n", "")) == limit
+
+    before, hit, after = result["context"]
+    assert hit == {key: value for key, value in message.items()
+                   if key not in ("content", "truncated", "contentLength")} | {"hit": True}
+    assert "content" not in hit                         # the target's text is sent once, in "message"
+    assert before["truncated"] == len(neighbor) - glimpse
+    assert before["content"].startswith("前") and before["content"].endswith("后")
+    assert len(before["content"].replace(f"\n[… {before['truncated']} characters omitted …]\n", "")) == glimpse
+    assert after["content"] == short and "truncated" not in after
+
+    whole = store.get_chat(ids[0], context_size=0)["message"]
+    assert whole["content"] == neighbor and "truncated" not in whole   # under the target cap: whole
     store.close()
 
 

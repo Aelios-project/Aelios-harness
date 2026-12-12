@@ -82,6 +82,13 @@ def test_today_and_the_workbench_show_what_the_fork_adds_but_never_a_handoff_let
         chrome_page.eval("document.getElementById('pictures-nav').click()")
         chrome_page.wait_for("document.querySelector('#drawer .pic-grid img')?.naturalWidth === 4")
         assert "reference.png" in chrome_page.eval("document.querySelector('#drawer .pic-grid').textContent")
+        # opened in the page from a blob: URL; /api/media needs the header a new window could not send
+        chrome_page.eval("document.querySelector('#drawer .pic-grid button').click()")
+        chrome_page.wait_for("document.querySelector('dialog.picture[open] .picture-stage img')?.naturalWidth === 4")
+        assert chrome_page.eval("document.querySelector('dialog.picture[open] .picture-stage img').src") \
+            .startswith("blob:")
+        chrome_page.eval("document.querySelector('dialog.picture[open] .picture-close').click()")
+        chrome_page.wait_for("!document.querySelector('dialog.picture[open]')")
 
         # the meter under the title: the share of the window, and the mark where the next handoff is due
         chrome_page.eval("setState({...view.state, context_tokens: 50000, context_window: 100000, handoff_at: 78000})")
