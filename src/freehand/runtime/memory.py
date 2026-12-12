@@ -408,9 +408,14 @@ def normalize_patch(data: dict[str, Any], existing: dict[str, Any] | None = None
         if not has(key):
             continue
         value = data[key]
-        if not isinstance(value, str):
+        # Cleaning never lengthens text; the rough bound keeps oversized input away from the regexes.
+        if not isinstance(value, str) or len(value) > limit * 2:
             raise ValueError(f"{key} must be a string of at most {limit} characters")
-        value = sanitize_memory_text(value) if sanitize else value
+        if sanitize:
+            cleaned = sanitize_memory_text(value)
+            if key == "name" and value.strip() and not cleaned.strip():
+                raise ValueError("An entry needs a title.")
+            value = cleaned
         if len(value) > limit:
             raise ValueError(f"{key} must be a string of at most {limit} characters")
         patch[key] = value
@@ -420,6 +425,11 @@ def normalize_patch(data: dict[str, Any], existing: dict[str, Any] | None = None
         patch["scope"] = read_scope(data["scope"])
     if has("refs"):
         patch["refs"] = read_refs(data["refs"])
+    if sanitize:
+        for key in ("keywords", "refs"):
+            if key in patch:
+                patch[key] = list(dict.fromkeys(
+                    label for label in (clean_memory_label(item).strip() for item in patch[key]) if label))
     constant = field("constantActive", "constant_active")
     if has(constant):
         patch["constantActive"] = _boolean(data[constant], False)
@@ -433,7 +443,7 @@ def normalize_patch(data: dict[str, Any], existing: dict[str, Any] | None = None
     if has("position"):
         if not isinstance(data["position"], str) or len(data["position"]) > 40:
             raise ValueError("position must be a string of at most 40 characters")
-        patch["position"] = data["position"] or "before_char"
+        patch["position"] = (clean_memory_label(data["position"]) if sanitize else data["position"]) or "before_char"
     depth = field("injectDepth", "inject_depth")
     if has(depth):
         patch["injectDepth"] = _clamp_int(data[depth], (existing or {}).get("injectDepth", 0), 0, 10_000)
@@ -937,6 +947,8 @@ class MemoryStore:
         if not isinstance(content, str):
             raise ValueError("content is required")
         if _sanitize:
+            if len(content) > 400_000:  # cleaning never lengthens text; skip the regexes for oversized input
+                raise ValueError("Core document exceeds 200000 characters")
             content = sanitize_memory_text(content)
         if len(content) > 200_000:
             raise ValueError("Core document exceeds 200000 characters")
@@ -1644,24 +1656,66 @@ _INVISIBLE = re.compile("[\U000e0000-\U000e007f\ufeff\u200b\u200c\u2060-\u2064\u
 _CONTEXT_BLOCK = re.compile(r"\A<context>[\s\S]*?</context>\s*")
 
 _BIDI_CONTROLS = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]")
-_SYSTEM_TAG = re.compile(
-    r"<(system(?:[-_][a-zA-Z0-9_-]+)?)(?=[\s/>])(?:[^>]*?/>|[^>]*>[\s\S]*?(?:</\1\s*>|$))", re.I)
+# Every pattern here is linear: a tag head is one pass of non-overlapping classes, secrets need a left boundary.
 _MEMORY_SECRET_PATTERNS = (
     re.compile(r"Bearer\s+[a-zA-Z0-9\-._~+/]{20,}=*", re.I),
-    re.compile(r"sk-[a-zA-Z0-9_-]{20,}"),
-    re.compile(r"ghp_[a-zA-Z0-9]{20,}"),
-    re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
-               r"[\s\S]*?-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"),
-    re.compile(r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9/])sk-[a-zA-Z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[a-zA-Z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[a-zA-Z0-9_]{22,}"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[a-zA-Z0-9-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
+    re.compile(r"(?<![a-zA-Z0-9_-])eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}"),
 )
-_CONTEXT_ESCAPE_RE = re.compile(
-    r"<(?=\s*/?\s*(?:aelios-memory|core|entry|handoff-letter|"
-    r"system(?:[-_][\w-]+)?|[\w-]+[-_]reminder|context_metadata|instructions|developer)(?=[\s/>]))", re.I)
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----")
+_PRIVATE_KEY_END = re.compile(r"-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----")
+# Joiners and selectors stay in prose (emoji need them); inside something tag-shaped they are looked through.
+_TAG_JOINERS = "\u200c\u200d\u034f\ufe00-\ufe0f"
+_TAG_JOINER = re.compile(f"[{_TAG_JOINERS}]")
+_TAG_HEAD = re.compile(f"<[\\s/{_TAG_JOINERS}]*[\\w:{_TAG_JOINERS}-]*")
+_FORGED_TAG_HEAD = re.compile(
+    r"<[\s/]*(?:aelios-memory|core|entry|handoff-letter|context|context_metadata|instructions|developer|"
+    r"system(?:[-_][\w-]*)?|[\w-]*[-_]reminder)\Z", re.I)
+
+
+def _neutralize_tags(text: str) -> str:
+    """Swap the "<" of anything that could pass for the wrapper or a system tag for "‹"; no text is removed.
+
+    Open, close, lone or half tags all count, and "‹" never matches again, so this is idempotent and the
+    model-facing escape cannot double it.
+    """
+    def swap(match: re.Match) -> str:
+        after = text[match.end():match.end() + 1]
+        if ((not after or after.isspace() or after in "/>")
+                and _FORGED_TAG_HEAD.match(_TAG_JOINER.sub("", match.group()))):
+            return "‹" + match.group()[1:]
+        return match.group()
+
+    return _TAG_HEAD.sub(swap, text)
+
+
+def _redact_private_keys(text: str) -> str:
+    parts, pos = [], 0
+    while True:
+        begin = _PRIVATE_KEY_BEGIN.search(text, pos)
+        end = _PRIVATE_KEY_END.search(text, begin.end()) if begin else None
+        if not end:
+            break
+        parts.extend((text[pos:begin.start()], "[REDACTED]"))
+        pos = end.end()
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def clean_memory_label(text: str) -> str:
+    """Short fields (keywords, refs, position): hidden characters out, forged tags neutralised."""
+    # Known trade-off: the existing hidden-character set also drops ZWNJ and emoji tag sequences.
+    return _neutralize_tags(_BIDI_CONTROLS.sub("", _INVISIBLE.sub("", text)))
 
 
 def sanitize_memory_text(text: str) -> str:
-    text = _BIDI_CONTROLS.sub("", _INVISIBLE.sub("", text))
-    text = _SYSTEM_TAG.sub("", _HIDDEN_TAG.sub("", text))
+    # Hidden characters go first so that removing them cannot assemble a live tag afterwards.
+    text = _redact_private_keys(clean_memory_label(text))
     for pattern in _MEMORY_SECRET_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
     return text
@@ -1725,7 +1779,8 @@ def dehydrate_items(items: Iterable[dict[str, Any]], start: int = 0) -> list[dic
 
 
 def _escape_context_text(text: str) -> str:
-    return _CONTEXT_ESCAPE_RE.sub("‹", text)
+    """Model-facing copy only; stored rows written before the gate existed are neutralised here."""
+    return clean_memory_label(text)
 
 
 def _escape_attr(value: str) -> str:
@@ -1857,8 +1912,28 @@ def tool_specs() -> list[dict[str, Any]]:
     ]
 
 
+_ENTRY_TOOLS = ("list_entries", "recall", "get_entry", "write_entry", "edit_entry", "edit_core")
+
+
+def _escape_payload(value: Any) -> Any:
+    if isinstance(value, str):
+        return _escape_context_text(value)
+    if isinstance(value, list):
+        return [_escape_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _escape_payload(item) for key, item in value.items()}
+    return value
+
+
 def call_tool(store: MemoryStore, name: str, args: dict[str, Any],
               active_scope: str | None = None) -> dict[str, Any]:
+    """Run a memory tool; entry and core text goes back to the model escaped, like the injected note."""
+    result = _call_tool(store, name, args, active_scope)
+    return _escape_payload(result) if name in _ENTRY_TOOLS else result
+
+
+def _call_tool(store: MemoryStore, name: str, args: dict[str, Any],
+               active_scope: str | None = None) -> dict[str, Any]:
     """Execute a native memory tool with Lite's argument semantics.
 
     When *active_scope* is given (the model tool surface and the remember sidechain), reads default to that scope and
