@@ -417,8 +417,10 @@ def test_memory_panel_renders_and_saves_white_box_files(client, chrome_page, iso
                      "memField('New entry content').value = 'Created in the panel.'; memClick('Create entry');")
     wait_until(lambda: (isolated_home / "memory" / "entries" / "Browser entry.md").is_file(),
                what="the entry file to be written")
-    chrome_page.wait_for("memPanel().textContent.includes('Current project entries') && "
-                         "memPanel().textContent.includes('Global shared entries')")
+    # The file is written before the panel redraws, and both group headings are there even when empty:
+    # wait for the entry itself to be drawn.
+    chrome_page.wait_for("[...memPanel().querySelectorAll('.memory-group')]"
+                         ".some((group) => group.textContent.includes('Browser entry'))")
     groups = chrome_page.eval("""[...memPanel().querySelectorAll('.memory-group')].map((group) => ({
       title: group.querySelector('h3')?.textContent || '',
       text: group.textContent,
