@@ -92,6 +92,46 @@ const view = {
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
   assetTimer: null,
 };
+// Another Freehand process (a terminal, an Aelios harness) writes this session's journal as it works. The server
+// sends the whole history each time, but rebuilding the transcript on every one leaves the renderer's memory high
+// long after the turn: keep the newest and draw it at most once a second, and not while the page is out of sight.
+const EXTERNAL_DRAW_MS = 1000;
+const external = { pending: null, timer: 0, drawn: null, drawing: false };
+const historyKey = (history) => JSON.stringify(history);
+
+function flushExternal() {
+  clearTimeout(external.timer);
+  external.timer = 0;
+  const pending = external.pending;
+  if (!pending) return;
+  if (pending.id !== view.session) { external.pending = null; return; }
+  if (document.hidden) return;                    // kept until the page is looked at again
+  if (view.replaying) { external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS); return; }
+  external.pending = null;
+  const key = pending.history ? historyKey(pending.history) : external.drawn;
+  if (pending.history && key !== external.drawn) {
+    external.drawn = key;
+    const top = log.scrollTop, stick = nearBottom();
+    external.drawing = true;
+    try { drawHistory(pending.history, atWork(pending.state)); } finally { external.drawing = false; }
+    setState(pending.state);
+    if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
+  }
+  refreshChanged();
+  loadOverview().catch(() => {});
+}
+
+function queueExternal(id, history, state) {
+  const previous = external.pending;
+  external.pending = {
+    id,
+    history: history || (previous && previous.id === id ? previous.history : null),
+    state,
+  };
+  if (document.hidden || external.timer) return;
+  external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS);
+}
+
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -1886,14 +1926,10 @@ function showEvent(ev) {
       break;
     case "external": {                                // another Freehand process works on this session
       if (view.replaying) break;
-      const top = log.scrollTop, stick = nearBottom();
-      drawHistory(ev.history, atWork(ev.state));
       setState(ev.state);
-      if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
-      refreshChanged();
-      loadOverview().catch(() => {});
+      queueExternal(view.session, ev.history, ev.state);
       if (ev.done) {
         announce("The model is done.");
         ended(view.session, view.state && view.state.title, "The model is done.");
@@ -2048,6 +2084,9 @@ function drawHistory(history, busy = false) {
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
   toBottom();
+  // A fresh open or handoff supersedes an external update that was waiting to be drawn.
+  if (!external.drawing) { clearTimeout(external.timer); external.timer = 0; external.pending = null; }
+  external.drawn = historyKey(history);
   log.classList.add("arriving");
   clearTimeout(view.arriving);
   view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
@@ -3479,6 +3518,9 @@ function stopListening() {
   view.reconnecting = false;
   if (view.stream) view.stream.close();
   view.stream = null;
+  clearTimeout(external.timer);
+  external.timer = 0;
+  external.pending = null;
   if (sessionReady) sessionReady();                   // close() does not settle a wait for the first event
   return sessionLoad;
 }
@@ -6458,7 +6500,9 @@ if (desktop && desktop.onCommand) {                   // the application menu's 
 
 // Back to the page: the session open is seen now (the tab's mark goes), and what changed meanwhile is drawn.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && view.overview) drawSessions();
+  if (document.hidden) return;
+  if (view.overview) drawSessions();
+  flushExternal();
 });
 
 // A session's address pasted into a tab that has the page open, or Back and Forward, change the hash: that session

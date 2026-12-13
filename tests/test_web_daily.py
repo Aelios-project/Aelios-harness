@@ -358,3 +358,36 @@ def test_daily_round_trip_preserves_each_draft_and_attachment(client, chrome_pag
     assert not page.exceptions
     for sid in (first, second):
         assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+
+
+def test_external_updates_are_coalesced_and_pause_while_hidden(daily):
+    daily.eval("""
+      window.__draws = 0;
+      window.__realDrawHistory = drawHistory;
+      drawHistory = (...args) => { window.__draws += 1; return window.__realDrawHistory(...args); };
+      window.__externalState = { ...view.state, elsewhere: true, busy: true };
+      window.__externalHistory = [{ type: "user", n: 0, text: "hello", at: 1 }];
+      window.__external = () => show({ type: "external", state: __externalState,
+                                       history: __externalHistory });
+    """)
+    daily.eval("__external(); __external(); __external();")
+    daily.wait_for("__draws === 1", timeout=3)
+    # A state-only update (the journal grew with something the page does not show) is not a redraw.
+    daily.eval("show({ type: 'external', state: { ...__externalState, elsewhere: true } });")
+    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    assert daily.eval("__draws") == 1
+    # A journal write that changes nothing the page shows (a memory pass, a transformation) is not a redraw.
+    daily.eval("__external()")
+    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    assert daily.eval("__draws") == 1
+    daily.eval("__externalHistory = [...__externalHistory, { type: 'assistant', text: 'hi', at: 2 }]; __external();")
+    daily.wait_for("__draws === 2", timeout=3)
+    # Out of sight: the latest history is kept, not drawn, until the page is looked at again.
+    daily.eval("Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });"
+               "__externalHistory = [...__externalHistory, { type: 'assistant', text: 'later', at: 3 }];"
+               "__external();")
+    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    assert daily.eval("__draws") == 2
+    daily.eval("Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });"
+               "document.dispatchEvent(new Event('visibilitychange'));")
+    daily.wait_for("__draws === 3", timeout=3)
