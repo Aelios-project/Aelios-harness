@@ -88,7 +88,7 @@ def test_a_page_that_connects_during_another_turn_gets_the_history_with_the_next
                        what="the first page to hear of the other turn")
             # A second page loaded the session before that update and only now listens: it never got it.
             later: list[dict] = []
-            client.events(sid, later)
+            client.events(sid, later)                                   # returns once its hello is in
             with open(journal, "a") as f:                                # a write the page does not show
                 f.write(json.dumps({"kind": "x_unshown", "ts": time.time()}) + "\n")
             wait_until(lambda: any(e["type"] == "external" for e in later), what="the next update")

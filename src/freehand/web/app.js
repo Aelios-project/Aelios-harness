@@ -1608,6 +1608,8 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  // The server sends another process's updates before anything of this process's that follows them.
+  if (external.pending && ev.type !== "external" && !view.replaying) flushExternal(true);
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -3477,18 +3479,20 @@ const external = { pending: null, timer: 0, drawn: null, drawing: false };
 // The same history draws differently while that turn runs (folded under a live line) and once it is over.
 const historyKey = (history, busy) => `${busy ? 1 : 0}${JSON.stringify(history)}`;
 
-function flushExternal() {
+// *now*: what came after it in the stream (a turn of this process's own, a command) is about to be drawn below it,
+// so it goes on the page first, seen or not, and is not drawn over that later.
+function flushExternal(now = false) {
   clearTimeout(external.timer);
   external.timer = 0;
   const pending = external.pending;
   if (!pending) return;
-  // another session now, or a turn of this process's own began meanwhile: its live events are drawing the page
-  if (pending.id !== view.session || view.state?.busy) { external.pending = null; return; }
-  if (document.hidden) return;                    // kept until the page is looked at again
+  if (pending.id !== view.session) { external.pending = null; return; }
+  if (document.hidden && !now) return;            // kept until the page is looked at again
   if (view.replaying) { external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS); return; }
   external.pending = null;
-  // view.state, not the state queued with the history: each event set it at once, and a later one (a rename) wins
-  const busy = atWork(view.state);
+  // drawn as that other turn is now (still running or over); a turn here that has begun draws itself from its own
+  // events, and view.state, not the state queued with the history, so that a later one (a rename) wins
+  const busy = Boolean(view.state?.elsewhere);
   if (pending.history && historyKey(pending.history, busy) !== external.drawn) {
     const top = log.scrollTop, stick = nearBottom();
     external.drawing = true;

@@ -393,7 +393,7 @@ def test_external_updates_are_coalesced_and_pause_while_hidden(daily):
     daily.wait_for("__draws === 3", timeout=3)
 
 
-def test_an_external_turn_that_ends_unchanged_still_settles_and_a_turn_here_is_not_redrawn(daily):
+def test_an_external_turn_that_ends_unchanged_still_settles(daily):
     daily.eval("""
       window.__base = { ...view.state, busy: false };
       window.__H = [{ type: "user", n: 0, text: "hello", at: 1 }, { type: "assistant", text: "hi there", at: 2 }];
@@ -403,16 +403,51 @@ def test_an_external_turn_that_ends_unchanged_still_settles_and_a_turn_here_is_n
     # The other process lets go of the session; its journal did not change since the last update.
     daily.eval("show({ type: 'external', state: { ...__base, elsewhere: false }, history: __H, done: true })")
     daily.wait_for("!log.querySelector('.turn.live') && Boolean(log.querySelector('.foot'))", timeout=3)
-    # A turn here that starts while an external update waits is drawn by its own events, not over by that update.
-    daily.eval("""
-      show({ type: "external", state: { ...__base, elsewhere: false },
-             history: [...__H, { type: "assistant", text: "one more", at: 3 }], done: true });
-      show({ type: "user", n: 1, text: "my next question", at: Date.now() / 1000, seq: 99001 });
-      show({ type: "title", title: "Renamed meanwhile" });
+
+
+def _external_turn_then_one_here(page, *, hidden=False, ack_first=False, short=False):
+    """Another process ends its turn with "one more", and a turn of this process's own follows before the update
+    for it is drawn."""
+    page.eval("""
+      window.__base = { ...view.state, busy: false };
+      window.__H = [{ type: "user", n: 0, text: "hello", at: 1 }, { type: "assistant", text: "hi there", at: 2 }];
+      show({ type: "external", state: { ...__base, elsewhere: true }, history: __H });
     """)
-    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
-    assert daily.eval("log.textContent.includes('my next question') && view.state.busy")
-    assert daily.eval("$('title').textContent") == "Renamed meanwhile"
+    page.wait_for("log.textContent.includes('hi there')", timeout=3)
+    if hidden:
+        page.eval("Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })")
+    page.eval("""show({ type: "external", state: { ...__base, elsewhere: false }, done: true,
+                        history: [...__H, { type: "assistant", text: "one more", at: 3 }] })""")
+    if ack_first:                     # the message's HTTP reply came before its event: the page knows it works
+        page.eval("setState({ ...view.state, busy: true })")
+        page.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    page.eval("""
+      show({ type: "user", n: 1, text: "my next question", at: Date.now() / 1000, seq: 99001 });
+      show({ type: "model_call", turn: 1, seq: 99002 });
+      show({ type: "text", delta: "a local reply", seq: 99003 });
+      show({ type: "title", title: "Renamed meanwhile", seq: 99004 });
+    """)
+    if short:                         # a reply without tools: over before the update would have been drawn
+        page.eval("show({ type: 'turn_end', status: 'replied', summary: '', seq: 99005,"
+                  " state: { ...view.state, busy: false } })")
+    page.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    if hidden:
+        page.eval("Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })")
+    page.wait_for("log.textContent.includes('a local reply')", timeout=3)
+    # what the other process wrote last, then the message here, then its reply: nothing drawn over, nothing lost
+    where = page.eval("['one more', 'my next question', 'a local reply'].map((t) => log.textContent.indexOf(t))")
+    assert -1 not in where and where == sorted(where), where
+    assert page.eval("$('title').textContent") == "Renamed meanwhile"
+    assert page.eval("Boolean(view.state.busy)") is (not short)
+
+
+@pytest.mark.parametrize("how", ["events_first", "reply_first", "hidden"])
+def test_what_another_turn_wrote_last_stays_above_a_turn_here(daily, how):
+    _external_turn_then_one_here(daily, hidden=how == "hidden", ack_first=how == "reply_first")
+
+
+def test_a_turn_here_over_within_the_wait_is_not_drawn_over(daily):
+    _external_turn_then_one_here(daily, short=True)
 
 
 def test_a_burst_of_external_updates_is_drawn_once_and_shows_the_newest(daily):
@@ -421,17 +456,14 @@ def test_a_burst_of_external_updates_is_drawn_once_and_shows_the_newest(daily):
       window.__realDrawHistory = drawHistory;
       drawHistory = (...args) => { window.__draws += 1; return window.__realDrawHistory(...args); };
     """)
-    # ten different transcripts within half a second, as a fast tool loop in a terminal writes them
-    daily.eval("""new Promise(async (resolve) => {
+    # ten different transcripts in one go, as a fast tool loop in a terminal writes them: no timer can run between
+    daily.eval("""{
       const state = { ...view.state, elsewhere: true, busy: false };
       const history = [{ type: "user", n: 0, text: "hello", at: 1 }];
       for (let i = 0; i < 10; i++) {
         history.push({ type: "assistant", text: `step ${i}`, at: 2 + i });
         show({ type: "external", state, history: [...history] });
-        await new Promise((r) => setTimeout(r, 40));
       }
-      resolve();
-    })""")
+    }""")
     daily.wait_for("log.textContent.includes('step 9')", timeout=3)
-    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
-    assert daily.eval("__draws") <= 2
+    assert daily.eval("__draws") == 1
