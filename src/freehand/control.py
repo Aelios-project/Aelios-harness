@@ -80,6 +80,20 @@ def clip(text: str, limit: int = OUTPUT_MAX) -> str:
     return text[: limit // 2] + f"\n… {len(text) - limit:,} characters …\n" + text[-limit // 2:]
 
 
+def external_event(shown: list[dict[str, Any]], last_shown: list[dict[str, Any]] | None,
+                   state: dict[str, Any], *, done: bool, finished: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The page's update for another process's turn, and the history to compare with next time.
+
+    A journal also grows with what the page does not show (a memory pass, a model call), so the transcript is only
+    sent when it actually changed, and once more when the other turn ends.
+    """
+    event = {"type": "external", "state": state, "done": done}
+    if not finished and shown == last_shown:
+        return event, last_shown if last_shown is not None else shown
+    event["history"] = shown
+    return event, shown
+
+
 def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
     if data.get("viewed"):
         return {"type": "context_edit", "viewed": True, "note": ui.viewed_note(data["viewed"])}
@@ -401,6 +415,7 @@ class Controller:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
         transcript, so the next message here goes on from it."""
+        last_shown: list[dict[str, Any]] | None = None
         while not self.closed:
             time.sleep(WATCH_EVERY_S)
             if self.busy:
@@ -427,7 +442,11 @@ class Controller:
                     self.fresh = self.fresh and not self.agent.items
                 asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
                 self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+                # A journal also grows with what the page does not show (a memory pass, a model call). Sending the
+                # whole transcript for those, several times a turn, makes the page parse and draw it for nothing.
+                event, last_shown = external_event(shown, last_shown, self.state(),
+                                                   done=was and not now, finished=not now)
+                self.emit(event)
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":

@@ -12,6 +12,7 @@ from fakes import FakeResponses, say, send_sse, stream_events
 from repl_driver import wait_until
 from test_server import Client
 from freehand import server, session
+from freehand.control import external_event
 from freehand.runtime.agent import Agent
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5E"
@@ -23,6 +24,20 @@ def _client(tmp_path, url):
     session.save_setting("api_base", url)
     session.set_trust(c.hub.cwd, True)
     return c
+
+
+def test_external_event_only_carries_history_when_it_changed():
+    shown = [{"type": "user", "text": "hi"}]
+    state = {"elsewhere": True}
+    event, last = external_event(shown, None, state, done=False, finished=False)
+    assert event == {"type": "external", "state": state, "done": False, "history": shown}
+    event, last = external_event(shown, last, state, done=False, finished=False)
+    assert "history" not in event
+    changed = shown + [{"type": "assistant", "text": "hello"}]
+    event, last = external_event(changed, last, state, done=False, finished=False)
+    assert event["history"] is changed
+    event, _ = external_event(changed, last, state, done=True, finished=True)
+    assert event["done"] is True and event["history"] is changed
 
 
 def test_a_turn_another_process_runs_is_followed_and_a_message_sent_meanwhile_is_refused(tmp_path, isolated_home):
