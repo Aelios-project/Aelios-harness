@@ -249,6 +249,9 @@ class Controller:
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
+        # the transcript last sent for another process's turn; None when a page has just connected, which may have
+        # loaded the session before that was sent and so gets it again with the next update
+        self.external_shown: list[dict[str, Any]] | None = None
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
@@ -415,7 +418,6 @@ class Controller:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
         transcript, so the next message here goes on from it."""
-        last_shown: list[dict[str, Any]] | None = None
         while not self.closed:
             time.sleep(WATCH_EVERY_S)
             if self.busy:
@@ -444,8 +446,8 @@ class Controller:
                 self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
                 # A journal also grows with what the page does not show (a memory pass, a model call). Sending the
                 # whole transcript for those, several times a turn, makes the page parse and draw it for nothing.
-                event, last_shown = external_event(shown, last_shown, self.state(),
-                                                   done=was and not now, finished=not now)
+                event, self.external_shown = external_event(shown, self.external_shown, self.state(),
+                                                            done=was and not now, finished=not now)
                 self.emit(event)
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:

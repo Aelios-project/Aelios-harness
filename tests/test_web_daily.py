@@ -365,7 +365,7 @@ def test_external_updates_are_coalesced_and_pause_while_hidden(daily):
       window.__draws = 0;
       window.__realDrawHistory = drawHistory;
       drawHistory = (...args) => { window.__draws += 1; return window.__realDrawHistory(...args); };
-      window.__externalState = { ...view.state, elsewhere: true, busy: true };
+      window.__externalState = { ...view.state, elsewhere: true, busy: false };   // as the server sends it
       window.__externalHistory = [{ type: "user", n: 0, text: "hello", at: 1 }];
       window.__external = () => show({ type: "external", state: __externalState,
                                        history: __externalHistory });
@@ -391,3 +391,47 @@ def test_external_updates_are_coalesced_and_pause_while_hidden(daily):
     daily.eval("Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });"
                "document.dispatchEvent(new Event('visibilitychange'));")
     daily.wait_for("__draws === 3", timeout=3)
+
+
+def test_an_external_turn_that_ends_unchanged_still_settles_and_a_turn_here_is_not_redrawn(daily):
+    daily.eval("""
+      window.__base = { ...view.state, busy: false };
+      window.__H = [{ type: "user", n: 0, text: "hello", at: 1 }, { type: "assistant", text: "hi there", at: 2 }];
+      show({ type: "external", state: { ...__base, elsewhere: true }, history: __H });
+    """)
+    daily.wait_for("log.querySelectorAll('.turn.live').length === 1", timeout=3)
+    # The other process lets go of the session; its journal did not change since the last update.
+    daily.eval("show({ type: 'external', state: { ...__base, elsewhere: false }, history: __H, done: true })")
+    daily.wait_for("!log.querySelector('.turn.live') && Boolean(log.querySelector('.foot'))", timeout=3)
+    # A turn here that starts while an external update waits is drawn by its own events, not over by that update.
+    daily.eval("""
+      show({ type: "external", state: { ...__base, elsewhere: false },
+             history: [...__H, { type: "assistant", text: "one more", at: 3 }], done: true });
+      show({ type: "user", n: 1, text: "my next question", at: Date.now() / 1000, seq: 99001 });
+      show({ type: "title", title: "Renamed meanwhile" });
+    """)
+    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    assert daily.eval("log.textContent.includes('my next question') && view.state.busy")
+    assert daily.eval("$('title').textContent") == "Renamed meanwhile"
+
+
+def test_a_burst_of_external_updates_is_drawn_once_and_shows_the_newest(daily):
+    daily.eval("""
+      window.__draws = 0;
+      window.__realDrawHistory = drawHistory;
+      drawHistory = (...args) => { window.__draws += 1; return window.__realDrawHistory(...args); };
+    """)
+    # ten different transcripts within half a second, as a fast tool loop in a terminal writes them
+    daily.eval("""new Promise(async (resolve) => {
+      const state = { ...view.state, elsewhere: true, busy: false };
+      const history = [{ type: "user", n: 0, text: "hello", at: 1 }];
+      for (let i = 0; i < 10; i++) {
+        history.push({ type: "assistant", text: `step ${i}`, at: 2 + i });
+        show({ type: "external", state, history: [...history] });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      resolve();
+    })""")
+    daily.wait_for("log.textContent.includes('step 9')", timeout=3)
+    daily.eval("new Promise((resolve) => setTimeout(resolve, 1200))")
+    assert daily.eval("__draws") <= 2

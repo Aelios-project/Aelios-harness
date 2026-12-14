@@ -1148,6 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
         with c.lock:
             missed = c.replay_after(after) if after is not None else None
             c.listeners.append(inbox.put)
+            c.external_shown = None                     # see Controller.external_shown
             hello_seq = c.seq
         try:
             self.send_response(200)
