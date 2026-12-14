@@ -92,46 +92,6 @@ const view = {
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
   assetTimer: null,
 };
-// Another Freehand process (a terminal, an Aelios harness) writes this session's journal as it works. The server
-// sends the whole history each time, but rebuilding the transcript on every one leaves the renderer's memory high
-// long after the turn: keep the newest and draw it at most once a second, and not while the page is out of sight.
-const EXTERNAL_DRAW_MS = 1000;
-const external = { pending: null, timer: 0, drawn: null, drawing: false };
-const historyKey = (history) => JSON.stringify(history);
-
-function flushExternal() {
-  clearTimeout(external.timer);
-  external.timer = 0;
-  const pending = external.pending;
-  if (!pending) return;
-  if (pending.id !== view.session) { external.pending = null; return; }
-  if (document.hidden) return;                    // kept until the page is looked at again
-  if (view.replaying) { external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS); return; }
-  external.pending = null;
-  const key = pending.history ? historyKey(pending.history) : external.drawn;
-  if (pending.history && key !== external.drawn) {
-    external.drawn = key;
-    const top = log.scrollTop, stick = nearBottom();
-    external.drawing = true;
-    try { drawHistory(pending.history, atWork(pending.state)); } finally { external.drawing = false; }
-    setState(pending.state);
-    if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
-  }
-  refreshChanged();
-  loadOverview().catch(() => {});
-}
-
-function queueExternal(id, history, state) {
-  const previous = external.pending;
-  external.pending = {
-    id,
-    history: history || (previous && previous.id === id ? previous.history : null),
-    state,
-  };
-  if (document.hidden || external.timer) return;
-  external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS);
-}
-
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -1648,6 +1608,8 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  // The server sends another process's updates before anything of this process's that follows them.
+  if (external.pending && ev.type !== "external" && !view.replaying) flushExternal(true);
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -1929,7 +1891,7 @@ function showEvent(ev) {
       setState(ev.state);
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
-      queueExternal(view.session, ev.history, ev.state);
+      queueExternal(view.session, ev.history);
       if (ev.done) {
         announce("The model is done.");
         ended(view.session, view.state && view.state.title, "The model is done.");
@@ -2086,7 +2048,7 @@ function drawHistory(history, busy = false) {
   toBottom();
   // A fresh open or handoff supersedes an external update that was waiting to be drawn.
   if (!external.drawing) { clearTimeout(external.timer); external.timer = 0; external.pending = null; }
-  external.drawn = historyKey(history);
+  external.drawn = historyKey(history, busy);
   log.classList.add("arriving");
   clearTimeout(view.arriving);
   view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
@@ -3507,6 +3469,47 @@ function pickProject(anchor) {
 // ---- sessions -----------------------------------------------------------------------------------------------------
 let sessionLoad = 0;
 let sessionReady = null;
+
+// Another Freehand process (a terminal, an Aelios harness) writes this session's journal as it works. The server
+// sends the whole history each time, but rebuilding the transcript on every one leaves the renderer's memory high
+// long after the turn: keep the newest and draw it at most once a second, and not while the page is out of sight.
+// (Here, with the session loading, so that the tests that load this part of the page alone have it.)
+const EXTERNAL_DRAW_MS = 1000;
+const external = { pending: null, timer: 0, drawn: null, drawing: false };
+// The same history draws differently while that turn runs (folded under a live line) and once it is over.
+const historyKey = (history, busy) => `${busy ? 1 : 0}${JSON.stringify(history)}`;
+
+// *now*: what came after it in the stream (a turn of this process's own, a command) is about to be drawn below it,
+// so it goes on the page first, seen or not, and is not drawn over that later.
+function flushExternal(now = false) {
+  clearTimeout(external.timer);
+  external.timer = 0;
+  const pending = external.pending;
+  if (!pending) return;
+  if (pending.id !== view.session) { external.pending = null; return; }
+  if (document.hidden && !now) return;            // kept until the page is looked at again
+  if (view.replaying) { external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS); return; }
+  external.pending = null;
+  // drawn as that other turn is now (still running or over); a turn here that has begun draws itself from its own
+  // events, and view.state, not the state queued with the history, so that a later one (a rename) wins
+  const busy = Boolean(view.state?.elsewhere);
+  if (pending.history && historyKey(pending.history, busy) !== external.drawn) {
+    const top = log.scrollTop, stick = nearBottom();
+    external.drawing = true;
+    try { drawHistory(pending.history, busy); } finally { external.drawing = false; }
+    setState(view.state);
+    if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
+  }
+  refreshChanged();
+  loadOverview().catch(() => {});
+}
+
+function queueExternal(id, history) {
+  const previous = external.pending;
+  external.pending = { id, history: history || (previous && previous.id === id ? previous.history : null) };
+  if (document.hidden || external.timer) return;
+  external.timer = setTimeout(flushExternal, EXTERNAL_DRAW_MS);
+}
 
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order

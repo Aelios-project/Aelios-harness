@@ -8,11 +8,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from fakes import FakeResponses, say, send_sse, stream_events
 from repl_driver import wait_until
 from test_server import Client
 from freehand import server, session
-from freehand.control import external_event
+from freehand.control import external_event, fcntl
 from freehand.runtime.agent import Agent
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5E"
@@ -38,6 +40,64 @@ def test_external_event_only_carries_history_when_it_changed():
     assert event["history"] is changed
     event, _ = external_event(changed, last, state, done=True, finished=True)
     assert event["done"] is True and event["history"] is changed
+
+
+@pytest.mark.skipif(fcntl is None, reason="the session lock needs fcntl")
+def test_the_end_of_another_turn_carries_the_history_even_when_the_journal_did_not_change(tmp_path, isolated_home):
+    srv = FakeResponses([[say("first")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        client.events(sid, seen)
+        client.request(f"/api/sessions/{sid}/message", {"text": "hello"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the first turn")
+        c = client.hub.controller(sid)
+        with open(c.agent.state_dir / "session.lock", "a+") as lock:    # another process's turn
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(c.dir / "log" / "journal.jsonl", "a") as journal:
+                journal.write(json.dumps({"kind": "assistant", "text": "from the terminal", "ts": time.time()}) + "\n")
+            wait_until(lambda: any(e["type"] == "external" and "history" in e for e in seen),
+                       what="the page to hear of the other turn")
+            # its last write was already sent: what remains is that it lets go of the session
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        wait_until(lambda: any(e["type"] == "external" and e.get("done") for e in seen), what="the other turn to end")
+    finally:
+        client.close()
+        srv.close()
+    done = next(e for e in seen if e["type"] == "external" and e.get("done"))
+    # the page draws that turn as over from this event, so it must not be left out as "nothing changed"
+    assert [e["text"] for e in done["history"] if e["type"] == "assistant"] == ["first", "from the terminal"]
+
+
+@pytest.mark.skipif(fcntl is None, reason="the session lock needs fcntl")
+def test_a_page_that_connects_during_another_turn_gets_the_history_with_the_next_update(tmp_path, isolated_home):
+    srv = FakeResponses([[say("first")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        client.events(sid, seen)
+        client.request(f"/api/sessions/{sid}/message", {"text": "hello"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the first turn")
+        c = client.hub.controller(sid)
+        journal = c.dir / "log" / "journal.jsonl"
+        with open(c.agent.state_dir / "session.lock", "a+") as lock:    # another process's turn
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(journal, "a") as f:
+                f.write(json.dumps({"kind": "assistant", "text": "from the terminal", "ts": time.time()}) + "\n")
+            wait_until(lambda: any(e["type"] == "external" and "history" in e for e in seen),
+                       what="the first page to hear of the other turn")
+            # A second page loaded the session before that update and only now listens: it never got it.
+            later: list[dict] = []
+            client.events(sid, later)                                   # returns once its hello is in
+            with open(journal, "a") as f:                                # a write the page does not show
+                f.write(json.dumps({"kind": "x_unshown", "ts": time.time()}) + "\n")
+            wait_until(lambda: any(e["type"] == "external" for e in later), what="the next update")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        client.close()
+        srv.close()
+    update = next(e for e in later if e["type"] == "external")
+    assert [e["text"] for e in update["history"] if e["type"] == "assistant"] == ["first", "from the terminal"]
 
 
 def test_a_turn_another_process_runs_is_followed_and_a_message_sent_meanwhile_is_refused(tmp_path, isolated_home):
