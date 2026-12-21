@@ -104,7 +104,7 @@ Do not treat local partial test results or dependency-audit success as a substit
 
 ## Desktop update acceptance
 
-The official feed is `microsoft/FreeHand` GitHub releases. The application stores its update channel explicitly;
+The official feed is `Aelios-project/Aelios-harness` GitHub releases. The application stores its update channel explicitly;
 plain numeric preview versions are not treated as stable automatically. Release discovery uses only public metadata
 and never needs the user's GitHub or model credentials. After selecting a newer version, the native updater is pinned
 to that release's metadata and assets. SHA-512 validation and native macOS signature verification remain enabled.

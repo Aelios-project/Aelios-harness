@@ -3,7 +3,7 @@
   "productName": "Freehand",
   "version": "0.1.6",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
-  "homepage": "https://github.com/microsoft/FreeHand",
+  "homepage": "https://github.com/Aelios-project/Aelios-harness",
   "license": "MIT",
   "private": true,
   "main": "main.js",
@@ -69,8 +69,8 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "microsoft",
-        "repo": "FreeHand",
+        "owner": "Aelios-project",
+        "repo": "Aelios-harness",
         "releaseType": "draft",
         "channel": "latest"
       }

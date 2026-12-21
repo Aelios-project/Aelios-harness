@@ -39,7 +39,7 @@ function fixture(t) {
 test("merged manifests select the correct Mac zip and Linux package in the real updater", async (t) => {
   const f = fixture(t);
   await merge(f.input, f.output, options);
-  const base = new URL("https://github.com/microsoft/FreeHand/releases/download/v0.2.0/");
+  const base = new URL("https://github.com/Aelios-project/Aelios-harness/releases/download/v0.2.0/");
   const info = parseUpdateInfo(fs.readFileSync(path.join(f.output, "latest-mac.yml"), "utf8"));
   assert.equal(info.freehandMacSigned, false);
   assert.equal(info.freehandUpdateChannel, "preview");

@@ -1,7 +1,7 @@
 // Release discovery is separate from installation: preview releases need not have a prerelease SemVer suffix.
 const semver = require("semver");
-const RELEASES = "https://github.com/microsoft/FreeHand/releases";
-const API = "https://api.github.com/repos/microsoft/FreeHand/releases";
+const RELEASES = "https://github.com/Aelios-project/Aelios-harness/releases";
+const API = "https://api.github.com/repos/Aelios-project/Aelios-harness/releases";
 
 async function publishedReleases(channel, request = fetch) {
   if (!["preview", "stable"].includes(channel)) throw new Error("Invalid update channel");
