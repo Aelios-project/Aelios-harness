@@ -18,6 +18,11 @@ All notable changes to Freehand are recorded here. The format follows
 - Complete multiple skills with `/` while composing a terminal message, without sending it early (#772).
 - Show the output of a personal status command above the terminal footer, with optional idle refresh (#739).
 
+### Changed
+- The desktop app checks for and downloads updates from Aelios-project/Aelios-harness releases instead of
+  microsoft/FreeHand, so an update can no longer replace this fork with upstream Freehand. The application id is
+  unchanged, keeping existing local data and sign-ins.
+
 ### Fixed
 - Project memory now follows the folder a session runs in. Starting in a real folder creates or reuses its Project
   record, so `write_entry` and `/remember` default to `project:<slug>`; **No project** sessions stay `global`.

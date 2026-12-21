@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const { EventEmitter } = require("node:events");
 const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMacInstall }
   = require("../desktop/updates");
-const base = "https://github.com/microsoft/FreeHand/releases";
+const base = "https://github.com/Aelios-project/Aelios-harness/releases";
 function release(version = "0.2.0", changes = {}) {
   const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
     `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`];
@@ -52,7 +52,7 @@ test("preview discovers numeric GitHub prereleases; stable excludes previews and
 
 test("release requests are bounded and unauthenticated, with stable-only 404 handling", async () => {
   const request = async (url, options) => {
-    assert.equal(url, "https://api.github.com/repos/microsoft/FreeHand/releases?per_page=100");
+    assert.equal(url, "https://api.github.com/repos/Aelios-project/Aelios-harness/releases?per_page=100");
     assert.ok(options.signal instanceof AbortSignal);
     assert.equal(options.headers.Authorization, undefined);
     return { ok: true, json: async () => [release()] };

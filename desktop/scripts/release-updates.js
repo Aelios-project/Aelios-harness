@@ -5,7 +5,7 @@ const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const yaml = require("js-yaml");
 const semver = require("semver");
-const REPO = "microsoft/FreeHand";
+const REPO = "Aelios-project/Aelios-harness";
 
 function settings(version, channel, macSigned) {
   if (semver.valid(version) !== version || !["preview", "stable"].includes(channel)
