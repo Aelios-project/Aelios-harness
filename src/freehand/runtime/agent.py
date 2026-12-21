@@ -3139,6 +3139,8 @@ class Agent:
         # no second rewrite happens in this turn until the model accepts the new history.
         rollback: tuple[list[dict[str, Any]], bool] | None = None
         rollback_media: tuple[int, list[dict[str, Any]]] | None = None
+        rollback_usage: Any = None
+        rollback_kind = "compaction"
         handoff_first = True
         if not self._media_active:
             self._begin_media_turn(len(self.items))
@@ -3185,12 +3187,15 @@ class Agent:
                     # summary replaces the list; keep the original to restore if the service rejects the new one.
                     before = self.items, self.edited_pending
                     media_before = self._media_start, list(self._media_records)
+                    usage_before = self.meta.get("compaction_usage")
                     if handoff_enabled:
                         rewritten = handoff_first and self._handoff(manual=False, reason="threshold")
+                        rollback_kind = "handoff"
                     else:
                         rewritten = self.compact_context()
+                        rollback_kind = "compaction"
                     if rewritten:
-                        rollback, rollback_media = before, media_before
+                        rollback, rollback_media, rollback_usage = before, media_before, usage_before
                 handoff_first = False
                 if reason := self._budget_stop():
                     return terminal("stopped_max_cost", reason)
@@ -3215,11 +3220,14 @@ class Agent:
                     if rollback is None:
                         before = self.items, self.edited_pending
                         media_before = self._media_start, list(self._media_records)
+                        usage_before = self.meta.get("compaction_usage")
                         recovered = handoff_enabled and self._handoff(manual=False, reason="overflow")
+                        rollback_kind = "handoff"
                         if not recovered:
                             recovered = self.compact_context(force=True)
+                            rollback_kind = "compaction"
                         if recovered:
-                            rollback, rollback_media = before, media_before
+                            rollback, rollback_media, rollback_usage = before, media_before, usage_before
                             continue
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return terminal("context_full", (f"the context no longer fits the model's window{window} tokens "
@@ -3229,11 +3237,14 @@ class Agent:
                     self.items, self.edited_pending = rollback
                     if rollback_media is not None and self._media_active:
                         self._media_start, self._media_records = rollback_media[0], list(rollback_media[1])
+                    if rollback_usage is not None:
+                        self.meta["compaction_usage"] = rollback_usage
                     self.context_est = _compaction.context_tokens(self)
-                    self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
+                    self.journal("transcript_revert", reason=rollback_kind, error=exc.body[:1500])
                     self.save_transcript()
                     self.save_meta()
-                    return terminal("error", ("The service rejected the compacted conversation. Restored the original "
+                    what = "the handoff letter" if rollback_kind == "handoff" else "the compacted conversation"
+                    return terminal("error", (f"The service rejected {what}. Restored the original "
                                               "and stopped to avoid repeated summary charges. "
                                               + self.failure_text(exc)))
                 last_good = self.state_dir / "transcript.last_good.json"

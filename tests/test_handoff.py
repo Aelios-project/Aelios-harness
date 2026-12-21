@@ -357,6 +357,8 @@ def test_rejected_handoff_restores_history_and_stops_without_writing_another_let
         records = [json.loads(line) for line in (agent.log_dir / "journal.jsonl").read_text().splitlines()]
         assert [r["kind"] for r in records if r.get("kind") in ("handoff", "transcript_revert")] == [
             "handoff", "transcript_revert"]
+        assert [r["reason"] for r in records if r.get("kind") == "transcript_revert"] == ["handoff"]
+        assert "rejected the handoff letter" in reason
     finally:
         server.close()
 

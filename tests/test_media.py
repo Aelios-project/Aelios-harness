@@ -131,6 +131,20 @@ def test_pillow_resizes_when_neither_sips_nor_imagemagick_is_installed(tmp_path,
         media.shrink_image(b"\x89PNG\r\n\x1a\n" + bytes(64), media.MAX_EDGE, media.SEND_MAX_BYTES)
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Pillow 13 is installed only on Python 3.11+")
+def test_pillow_resizes_when_the_installed_tools_fail(monkeypatch):
+    def broken(*args):
+        raise media.MediaError("sips could not resize the image")
+    monkeypatch.setattr(media.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(media, "_sips_resize", broken)
+    monkeypatch.setattr(media, "_magick_resize", broken)
+    out = media.shrink_image(png_bytes(2400, 1200), media.MAX_EDGE, media.SEND_MAX_BYTES)
+    assert media.image_mime(out) == "image/png"
+    # When Pillow cannot help either, the first tool's reason is reported.
+    with pytest.raises(media.MediaError, match="sips could not"):
+        media.shrink_image(b"\x89PNG\r\n\x1a\n" + bytes(64), media.MAX_EDGE, media.SEND_MAX_BYTES)
+
+
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("sips"), reason="macOS sips only")
 def test_agent_shrinks_direct_attachment_before_the_request(tmp_path):
     srv = FakeResponses([[say('Seen.<pic-summary n="1">A wide red image.</pic-summary>')]])

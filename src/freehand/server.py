@@ -66,6 +66,7 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 256_000_000         # a message may carry several original images
+RESIZE_SLOTS = threading.BoundedSemaphore(2)  # re-encoding originals is CPU and memory heavy: two at a time
 # Original bytes accepted for an attached image or a picture preview. A message's images are optimised to the
 # session's budget (attachments.prepare) before they reach the runtime, which prepares what it sends once more.
 IMAGE_MAX = attachments.INPUT_MAX
@@ -1384,7 +1385,8 @@ class Handler(BaseHTTPRequestHandler):
                 for i, (name, raw) in enumerate(images[:IMAGES_MAX]):
                     if len(raw) > budget:
                         try:
-                            images[i] = (name, attachments.prepare(raw, budget))
+                            with RESIZE_SLOTS:
+                                images[i] = (name, attachments.prepare(raw, budget))
                         except ValueError as exc:
                             raise ApiError(413, f"{name} was not attached ({exc}).") from None
                 mode = data.get("mode", "steer")

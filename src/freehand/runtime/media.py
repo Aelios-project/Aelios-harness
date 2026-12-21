@@ -399,16 +399,21 @@ def shrink_image(data: bytes, max_edge: int, max_bytes: int) -> bytes:
     mime = image_mime(data)
     if not mime:
         raise MediaError("not a supported image")
-    magick = bool(shutil.which("magick") or shutil.which("convert"))
-    if shutil.which("sips"):
-        try:
-            return _sips_resize(data, mime, max_edge, max_bytes)
-        except MediaError:
-            if not magick:
-                raise
-    if magick:
-        return _magick_resize(data, mime, max_edge, max_bytes)
-    return _pillow_resize(data, mime, max_edge, max_bytes)
+    first: MediaError | None = None
+    tools = [(shutil.which("sips"), _sips_resize),
+             (shutil.which("magick") or shutil.which("convert"), _magick_resize)]
+    for found, resize in tools:
+        if found:
+            try:
+                return resize(data, mime, max_edge, max_bytes)
+            except MediaError as exc:
+                first = first or exc
+    try:
+        return _pillow_resize(data, mime, max_edge, max_bytes)
+    except MediaError:
+        if first is not None:  # Pillow is missing or failed too: the local tool's reason is the more useful one.
+            raise first from None
+        raise
 
 
 # ---- pic-summary parsing and one-time image folding ------------------------------------------------------------- #
