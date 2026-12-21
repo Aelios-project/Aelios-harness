@@ -175,7 +175,19 @@ Harness 以及同样只用 bash 的 mini-swe-agent。在同一批机器、同一
 （Claude Code 41.6% 对 34.9%）和 DeepSeek V4.1 Flash（DeepSeek Harness 28.9% 对 23.8%）上得分都更高。Freehand 面向前沿
 模型；用较小的模型时，该模型的第一方框架可能更合适。
 
-其他基线、消融实验和分析见论文；如何用 Freehand 跑这些基准见 [docs/benchmarks.md](docs/benchmarks.md)。
+其他基线、消融实验和分析见论文。
+
+### 运行基准测试
+
+**进行基准评测时，请使用 Freehand 的无交互运行时（Headless Runtime）。** 它与交互式产品共用相同的 Agent Loop 和基础系统提示词，
+但不要求模型生成面向用户的命令描述。交互式进度汇报和下一句建议默认关闭。
+
+- **基于 Harbor 的基准测试：** 使用内置的 [Harbor 适配器](docs/benchmarks.md#using-harbor)。
+- **其他评测框架：** 在任务环境中直接运行 [Freehand Runtime](src/freehand/runtime/)。使用默认的 Responses API 时，
+  仅需 Python 3.9+ 和标准库。
+- **简单自动化：** 使用 `freehand -p` 进行非交互式执行，同时保留本地配置。
+
+安装和配置方法见[基准测试文档](docs/benchmarks.md)。
 
 ## 模型与服务商
 

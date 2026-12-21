@@ -229,9 +229,9 @@ def test_the_model_picker_says_names_as_people_do_and_which_service_offers_each(
     page.wait_for("Boolean(document.querySelector('.pop.models .model-list button'))")
     rows = page.eval("[...document.querySelectorAll('.pop.models .model-list button')].map(b => "
                      "[b.querySelector('.name').textContent, b.querySelector('.source')?.textContent || '', b.title])")
-    assert ["GPT-6.1 Sol", "acme", "acme-gpt-6.1-sol"] in rows
-    assert ["GPT-6.1 Sol", "relay", "relay-gpt-6.1-sol"] in rows
-    assert ["Claude Opus 5.5", "", "claude-opus-5-5"] in rows
+    assert ["GPT-6.1 Sol", "OpenAI API › acme", "acme-gpt-6.1-sol"] in rows
+    assert ["GPT-6.1 Sol", "OpenAI API › relay", "relay-gpt-6.1-sol"] in rows
+    assert ["Claude Opus 5.5", "OpenAI API", "claude-opus-5-5"] in rows
     # the tick sits by the current model's name, in green, so every service's word stays in one column
     assert page.eval("document.querySelector('.pop.models button.current .name').nextElementSibling"
                      ".classList.contains('i')")
@@ -240,7 +240,7 @@ def test_the_model_picker_says_names_as_people_do_and_which_service_offers_each(
                   "document.body.append(s); const c = getComputedStyle(s).color; s.remove(); return c; })()")
     rights = page.eval("[...document.querySelectorAll('.pop.models .source')]"
                        ".map(s => s.getBoundingClientRect().right)")
-    assert len(rights) == 2 and abs(rights[0] - rights[1]) < 1
+    assert len(rights) == 3 and max(rights) - min(rights) < 1
     # a search finds a model by the name it shows as well as by its own
     page.call("Input.insertText", {"text": "opus 5.5"})
     page.wait_for("document.querySelectorAll('.pop.models .model-list button').length === 1")
@@ -333,6 +333,32 @@ def test_a_working_conversation_is_seen_in_a_folded_project_and_its_dot_never_co
     # the dot alone says it: the row does not also write "working"
     assert "working" not in page.eval("[...document.querySelectorAll('#sessions .row .meta')]"
                                       ".map(m => m.textContent).join(' ')")
+
+
+def test_folded_conversations_show_working_then_unread_until_reviewed(page):
+    page.eval("""view.overview.no_project.sessions = [
+      {id: 'writing', title: 'Release notes', busy: true, updated: 100},
+      {id: 'done', title: 'Draft ready', busy: false, updated: 100}
+    ];
+    seen.done = 0;
+    drawSessions();""")
+    dot = "document.querySelector('#conversations .side-head .dot')"
+    assert page.eval(dot) is None
+    ui.click(page, "#conversations-heading")
+    assert page.eval(f"{dot}?.className") == "dot working"
+    assert page.eval(f"{dot}.getBoundingClientRect().width") > 0
+    assert page.eval(f"{dot}.getAttribute('aria-label')") == "1 conversation working"
+    page.eval("Object.assign(view.overview.no_project.sessions[0], {busy: false, updated: 110}); drawSessions()")
+    assert page.eval(f"{dot}.className") == "dot unread"
+    assert page.eval(f"{dot}.title") == "2 conversations finished since you last looked"
+    page.eval("freehandLanguage('zh')")
+    assert page.eval(f"{dot}.title") == "2 个会话已完成，尚未查看"
+    ui.click(page, "#conversations-heading")
+    assert page.eval(dot) is None
+    assert page.eval("document.querySelectorAll('#conversation-list .row.unread').length") == 2
+    ui.click(page, "#conversations-heading")
+    page.eval("markSeen('writing'); markSeen('done'); drawSessions()")
+    assert page.eval(dot) is None
 
 
 def test_a_runs_dots_line_up_with_the_text_and_its_thread_runs_through_their_centres_between_them(page):

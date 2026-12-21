@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand import safepath, session
+
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
@@ -180,7 +182,16 @@ class Snapshots:
             return []
 
     def _save(self, entries: list[dict[str, Any]]) -> None:
-        self.index.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
+        """Through a temporary file: an interrupted write must not leave a truncated index that reads as no
+        checkpoints at all (which silently drops the file history of every turn)."""
+        tmp = self.index.with_name(f".{self.index.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
+            os.replace(tmp, self.index)
+        except BaseException:
+            with contextlib.suppress(OSError):  # Cleanup must not hide the original write error.
+                tmp.unlink()
+            raise
 
     def _commit(self, message: str) -> str:
         with self._locked():
@@ -247,25 +258,34 @@ class Snapshots:
         self.left_out = getattr(self, "left_out", 0) + len(big)
         return nested
 
-    def checkpoint_async(self, label: str, then: Any, lock: Any = None) -> threading.Event:
+    def checkpoint_async(self, label: str, then: Any, lock: Any = None, *,
+                         after: threading.Event | None = None) -> threading.Event:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
         commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
         done = threading.Event()
+        # Reserve before scheduling: a reply can finish even before the worker gets its first timeslice.
+        guard = contextlib.ExitStack()
+        guard.enter_context(session.checkpointing(self.index.parent))
 
         def run() -> None:
-            commit = None
             try:
-                if lock is not None:
-                    with lock:
-                        commit = self.checkpoint(label)
-                else:
-                    commit = self.checkpoint(label)
+                with guard:
+                    commit = None
+                    try:
+                        if after is not None:
+                            after.wait()
+                        with lock if lock is not None else contextlib.nullcontext():
+                            commit = self.checkpoint(label)
+                    finally:
+                        then(commit)
             finally:
-                try:
-                    then(commit)
-                finally:
-                    done.set()
-        threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+                done.set()
+
+        try:
+            threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+        except BaseException:
+            guard.close()
+            raise
         return done
 
     def checkpoint(self, label: str) -> str | None:
@@ -289,11 +309,22 @@ class Snapshots:
             return None
         self._consecutive_timeouts = 0
         self.disabled = None
-        entries = self.entries()
-        entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                        "owner": self.index.parent.name})
-        self._save(entries)
+        with self._locked():                          # read, append and write as one step across processes
+            entries = self.entries()
+            entries.append({"commit": commit, "label": label[:200], "time": time.time(),
+                            "owner": self.index.parent.name})
+            self._save(entries)
         return commit
+
+    def drop(self, commit: str) -> bool:
+        """Forget one checkpoint, under the lock so a checkpoint another process adds meanwhile is not lost."""
+        with self._locked():
+            entries = self.entries()
+            kept = [entry for entry in entries if entry.get("commit") != commit]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
+            return True
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -439,11 +470,11 @@ class Snapshots:
     def undo(self, require_end: bool = False,
              force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
         """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
-        entries = self.entries()
-        if not entries:
-            return None
-        last = entries[-1]
         with self._locked():
+            entries = self.entries()
+            if not entries:
+                return None
+            last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
@@ -507,14 +538,13 @@ class Snapshots:
                 self._remove(path)
             elif isinstance(result, bytes):
                 self._clear_dir(path)
-                (self.workdir / path).parent.mkdir(parents=True, exist_ok=True)
-                (self.workdir / path).write_bytes(result)
+                safepath.write_bytes(self.workdir, self.workdir / path, result)
             else:
                 self._clear_dir(path)
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
             for i in range(0, len(paths), 200):
-                self._git("checkout", source, "--", *paths[i:i + 200])
+                self._git("checkout", source, "--", *(f":(literal){p}" for p in paths[i:i + 200]))
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
         return changes
@@ -550,6 +580,13 @@ class Snapshots:
         try:
             for _, path in changes:
                 target = self.workdir / path
+                # Every path is checked before anything changes: a link on the way would carry the restore out of
+                # the working folder, so the whole restore is refused rather than done in part.
+                try:
+                    safepath.check_within(self.workdir, target)
+                except safepath.OutsideRoot:
+                    raise SnapshotError(f"Cannot restore files: {path} is reached through a link or lies outside "
+                                        f"{self.workdir}. No files were changed; checkpoints were kept.") from None
                 # Old file paths can now be inside a repository, even when that repository is not selected.
                 for parent in target.parents:
                     if parent == self.workdir or parent in checked:
@@ -565,25 +602,17 @@ class Snapshots:
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
-        try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        except FileNotFoundError:
-            pass
+        safepath.remove(self.workdir, target)
         parent = target.parent
-        while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
+        while parent != self.workdir and not parent.is_symlink() and parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
 
     def _clear_dir(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
         if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+            safepath.remove(self.workdir, target)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
@@ -597,7 +626,7 @@ class Snapshots:
                 self._clear_dir(path)
                 to_checkout.append(path)
         for i in range(0, len(to_checkout), 200):
-            self._git("checkout", commit, "--", *to_checkout[i:i + 200])
+            self._git("checkout", commit, "--", *(f":(literal){p}" for p in to_checkout[i:i + 200]))
         return changes
 
 

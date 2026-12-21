@@ -45,7 +45,7 @@ from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.selection import PasteMode, SelectionState, SelectionType
 from prompt_toolkit.utils import get_cwidth
 
-from freehand import meter
+from freehand import meter, usercommands
 
 Fragments = list[tuple[str, str]]
 SHORTCUTS = [("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
@@ -126,6 +126,24 @@ def fit(text: str, width: int) -> str:
             break
         out, used = out + ch, used + w
     return out + "…"
+
+
+def _clip_fragments(frags: Fragments, width: int) -> Fragments:
+    """Cut styled *frags* to at most *width* terminal cells while stripping control chars and keeping ANSI styles."""
+    if width <= 0:
+        return []
+    out: Fragments = []
+    used = 0
+    for st, text in frags:
+        for ch in text:
+            if ord(ch) < 32 or ord(ch) == 127:
+                continue
+            w = get_cwidth(ch)
+            if used + w > width:
+                return out
+            out.append((st, ch))
+            used += w
+    return out
 
 
 def hold_screen(app: Application[Any]) -> None:
@@ -741,6 +759,7 @@ class InputArea:
                  needs_arg: set[str] = frozenset(), input: Any = None, output: Any = None,
                  log: "ScreenLog | None" = None, vim: bool = False) -> None:
         self.host, self.commands, self.files, self.needs_arg = host, commands, files, needs_arg
+        self.skills: list[str] = []            # "/name" of each skill, offered in the middle of a message
         self.buffer = InputBuffer(history=history, multiline=True, on_text_changed=lambda _: self._text_changed())
         self.find = Buffer(multiline=False, on_text_changed=lambda _: self._find_changed())   # Ctrl-F's query
         self.finding: str | None = None        # Ctrl-F: "typing" the query, or "moving" between its matches
@@ -932,6 +951,16 @@ class InputArea:
             inside = [c for c in self.commands if before[1:] and before[1:] in c[1:] and c not in starts]
             return [(c, c, self.commands[c]) for c in starts + inside]
         word = before.split()[-1] if before and not before[-1].isspace() else ""
+        if word.startswith("/") and len(before) > len(word) and not before.startswith("!"):
+            visible = usercommands.prose(before)
+            if not visible.endswith(word):
+                return []
+            # in the middle of a message only skills complete, and one already named is not offered again
+            named = {"/" + m[1].lower() for m in usercommands.INLINE.finditer(visible[:-len(word)])}
+            starts = [c for c in self.skills if c.startswith(word.lower()) and c not in named]
+            inside = [c for c in self.skills if len(word) > 1 and word[1:].lower() in c[1:] and c not in starts
+                      and c not in named]
+            return [(c, c, self.commands.get(c, "")) for c in starts + inside]
         if word.startswith("@") and self.files is not None:
             # a folder goes in without the space after it, and the menu stays open on what is inside it
             return [("@" + p + ("" if p.endswith("/") else " "), p, "folder" if p.endswith("/") else "")
@@ -944,7 +973,7 @@ class InputArea:
     def _accept_menu(self) -> str:
         insert = self.menu[self.menu_at][0]
         before = self.buffer.document.text_before_cursor
-        token = before if insert.startswith("/") else before.split()[-1]
+        token = before.split()[-1]
         self.buffer.delete_before_cursor(len(token))
         self.buffer.insert_text(insert)
         self.menu_closed = not insert.endswith("/")
@@ -1025,9 +1054,11 @@ class InputArea:
         def _(event: Any) -> None:
             insert = self.menu[self.menu_at][0]
             if insert.startswith("/"):
-                if insert in self.needs_arg:
+                before = self.buffer.document.text_before_cursor
+                if insert in self.needs_arg or len(before) > len(before.split()[-1]):
                     self._accept_menu()
-                    self.buffer.insert_text(" ")
+                    if not self.buffer.document.text_after_cursor[:1].isspace():
+                        self.buffer.insert_text(" ")
                     return
                 self._accept_menu()
                 self._submit()
@@ -1290,6 +1321,9 @@ class InputArea:
                                  filter=Condition(self.menu_visible)),
             ConditionalContainer(Window(FormattedTextControl(self._help), dont_extend_height=True),
                                  filter=Condition(lambda: self.help and not self.menu_visible())),
+            ConditionalContainer(Window(FormattedTextControl(self._status_row), height=1, wrap_lines=False),
+                                 filter=Condition(lambda: bool(self._status_line())
+                                                  and not self.menu_visible() and not self.help)),
             ConditionalContainer(Window(FormattedTextControl(self._footer), height=1),
                                  filter=Condition(lambda: not self.menu_visible() and not self.help)),
         ])
@@ -1366,6 +1400,21 @@ class InputArea:
         if self.host.busy:
             return [("class:dim", "enter queues a message")]
         return [("class:dim", "? for shortcuts")]
+
+    def _status_line(self) -> str | None:
+        """The user's status-line command output, if any (one row above the footer)."""
+        fn = getattr(self.host, "status_line_text", None)
+        text = fn() if callable(fn) else None
+        return text if isinstance(text, str) and text else None
+
+    def _status_row(self) -> Fragments:
+        """Render the user status line above the footer, keeping ANSI colors and clipping to terminal width."""
+        line = self._status_line()
+        if line is None:
+            return []
+        text = OSC.sub("", line.rsplit("\r", 1)[-1]).expandtabs(4)
+        frags = [(st, t) for st, t, *_ in to_formatted_text(ANSI(text))]
+        return _clip_fragments(frags, self._width())
 
     def _footer(self) -> Fragments:
         """The model and a hint on the left; context and cost on the right. A row too short for all of it first

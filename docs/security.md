@@ -15,7 +15,16 @@ boundary around Freehand, and inside it every decision is the model's.
   or web page can try to steer it (prompt injection); without a sandbox, a steered model can do anything a command
   can.
 - **Opening a folder runs nothing from it.** Freehand reads a folder (git's file list for `@` mentions, the snapshots
-  `/undo` uses) without running hooks or commands a repository's own `.git/config` names.
+  `/undo` uses, the Git panel and header as they open and refresh) without running hooks, content filters, signature
+  checks or other commands a repository's own `.git/config` names. A file a filter would have to convert is shown
+  as "not checked" instead. Freehand's own helper processes start from its installation and do not import code from
+  the folder they run in. Only Git actions you confirm (commit, push, pull, merge) run your hooks and signing.
+- **A push goes where you confirmed.** The header and the Git panel show the remote branch before you push, and the
+  push updates only that branch; if the repository's configuration changed in between, nothing is pushed. A
+  repository cannot choose the program run on the other side of a push.
+- **Cleanup and undo stay inside their folders.** `freehand gc`, deleting a session and undo/rewind never follow a
+  symbolic link out of Freehand's home or the working folder. An undo that would have to write through a link is
+  refused as a whole, with nothing changed.
 - **Your environment is passed on.** Commands inherit your environment variables, API keys among them, unless
   `shell_environment_policy` in `config.json` leaves them out (`{"ignore_default_excludes": false}` drops every
   `*KEY*`, `*SECRET*` and `*TOKEN*` variable).

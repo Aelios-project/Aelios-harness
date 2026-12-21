@@ -1,6 +1,8 @@
 """The confirmation previews only the files that the existing ownership-checked rewind can restore."""
 import threading
 
+import pytest
+
 from freehand import session
 from test_server import project as project_fixture
 
@@ -72,6 +74,27 @@ def test_preview_uses_the_selected_message_not_just_the_latest_turn(project):
     assert {f['path'] for f in preview(project, c, 0)['files']} == {'first.txt', 'second.txt'}
     assert {f['path'] for f in preview(project, c, 1)['files']} == {'second.txt'}
     assert project.request(f'/api/sessions/{c.dir.name}/rewind-preview?n=2')[0] == 409
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85", "\n"])
+def test_rewind_matches_preview_when_a_message_contains_a_line_separator(project, separator):
+    c = conversation(project)
+    text = "First" + separator + "question"
+    first = message(c, text)
+    (c.cwd / "first.txt").write_text("one")
+    finish(c, first)
+    second = message(c, "Second")
+    (c.cwd / "second.txt").write_text("two")
+    finish(c, second)
+
+    expected = {"first.txt", "second.txt"}
+    assert {f["path"] for f in preview(project, c, 0)["files"]} == expected
+    status, data = project.request(f"/api/sessions/{c.dir.name}/rewind", {"n": 0, "what": "both"})
+    assert status == 200
+    assert data["text"] == text
+    assert data["files"] == len(expected)
+    assert all(not (c.cwd / name).exists() for name in expected)
+    assert c.asked_count() == len(c.asked()) == 0
 
 
 def test_preview_conflict_still_allows_conversation_only(project):

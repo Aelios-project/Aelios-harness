@@ -38,8 +38,11 @@
       <button id="new" class="new" type="button" aria-current="page"><span>New conversation</span>
         <kbd data-key="N"></kbd></button>
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
-      <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
-              aria-label="Activity"><span>Activity</span></button>
+      <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations">
+        <span>Activity</span>
+        <span class="badge running" role="img" hidden></span>
+        <span class="badge unread" role="img" hidden></span>
+      </button>
     </nav>
     <nav class="side-group" id="workbench-nav" aria-labelledby="workbench-heading">
       <h2 id="workbench-heading">Workbench</h2>

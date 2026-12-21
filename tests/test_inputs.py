@@ -54,7 +54,7 @@ def test_images_named_in_a_message_are_found_however_they_are_written(tmp_path):
             "also fake.png and missing.png.")
     images, problems = inputs.find_images(text, tmp_path)
     assert [p.name for p, _ in images] == ["Screen Shot.png", "a.jpg"]
-    assert images[0][1]["image_url"].startswith("data:image/png;base64,")
+    assert images[0][1] == PNG
     assert len(problems) == 1 and "fake.png was not attached (not a valid image)" in problems[0]
 
 
@@ -108,7 +108,7 @@ def test_windows_image_paths_are_converted_without_losing_separators(tmp_path, w
     spelling = quote + raw + quote
     images, problems = inputs.find_images(f"what is in {spelling}?", tmp_path)
     assert [p for p, _ in images] == [path] and problems == []
-    assert images[0][1]["image_url"].startswith("data:image/png;base64,")
+    assert images[0][1] == PNG
     assert inputs.image_path("  " + spelling + " \n", tmp_path) == path
     assert calls == [raw, raw]
 
@@ -270,3 +270,41 @@ def test_an_image_path_in_a_message_is_attached(tmp_path):
     parts = srv.requests[0]["input"][-1]["content"]
     assert parts[0]["text"].endswith("what is in shot.png?") and parts[1]["type"] == "input_image"
     assert "shot.png·40bytes" in re.sub(r"\s", "", drv.out)              # long paths wrap; under 1 KB in bytes
+
+
+def test_menu_in_the_middle_of_a_message_offers_skills_only(tmp_path):
+    from freehand import tui
+    area = tui.InputArea.__new__(tui.InputArea)
+    area.commands = {"/model": "m", "/deploy": "ship"}
+    area.skills = ["/deploy", "/debug"]
+    area.files = None
+    assert [m[0] for m in area._suggest("run /de")] == ["/deploy", "/debug"]
+    assert [m[0] for m in area._suggest("use /deploy then /de")] == ["/debug"]
+    assert area._suggest("run /mo") == []
+    assert [m[0] for m in area._suggest("/mo")] == ["/model"]
+    assert [m[0] for m in area._suggest("/deploy then /de")] == ["/debug"]
+    assert area._suggest("example `run /de") == []
+    assert area._suggest("example\n```sh\nrun /de") == []
+    assert [m[0] for m in area._suggest("`run /deploy` then /de")] == ["/deploy", "/debug"]
+
+
+def test_enter_completes_an_inline_skill_without_sending_the_message(tmp_path, isolated_home):
+    skill = isolated_home / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: ship it\n---\nSteps\n")
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.send("Please /dep")
+        area = drv.app.prompt
+        wait_until(area.menu_visible)
+        drv.send("\r")
+        wait_until(lambda: drv.app.turns_started or area.buffer.text == "Please /deploy ")
+        assert not drv.app.turns_started and not srv.requests
+        drv.turn("staging")
+        text = srv.requests[0]["input"][-1]["content"][0]["text"]
+        assert "Please /deploy staging" in text and text.count("Use the `deploy` skill") == 1
+        drv.quit()
+    finally:
+        srv.close()
