@@ -765,7 +765,11 @@ def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_p
         chrome_page.wait_for("document.querySelector('#model .effort').textContent === 'Low'")
         assert chrome_page.eval("view.session") is None and not hub.controllers
         assert chrome_page.eval("document.getElementById('input').value") == "half a message"
-        assert chrome_page.eval("document.activeElement.id") == "input"          # typing goes on where it was
+        assert chrome_page.eval("document.activeElement.matches('.pop.models input')")
+        assert chrome_page.eval("document.querySelector('.pop.models .seg .on').textContent") == "Low"
+        chrome_page.eval("document.getElementById('input').focus()")
+        assert chrome_page.eval("!document.querySelector('.pop.models') && document.activeElement.id === 'input'")
+        assert chrome_page.eval("document.activeElement.value") == "half a message"
         chrome_page.eval("window.__beforeReload = 1; location.reload()")
         chrome_page.wait_for("!window.__beforeReload && typeof view !== 'undefined' && Boolean(view.overview)"
                              " && document.getElementById('input').value === 'half a message'"

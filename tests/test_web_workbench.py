@@ -307,8 +307,10 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
     page = chrome_page
     start(page, client, run)                           # the open one counts as seen: not one of those
     page.eval(f"unmarkSeen({bad!r}, 0); unmarkSeen({done!r}, 0); drawSessions()")
-    assert page.eval("$('inbox').querySelector('.badge').textContent") == "3"
+    badges = "[...document.querySelectorAll('#inbox .badge:not([hidden])')].map(b => [b.textContent, b.title])"
     try:
+        assert page.eval(badges) == [["1", "Running: 1"], ["2", "Needs review: 2"]]
+        assert page.eval("new Set([...document.querySelectorAll('#inbox .badge')].map(b => b.offsetTop)).size") == 1
         page.eval("freehandWorkbench.open('tasks')")
         page.wait_for("Boolean(document.querySelector('.act-card'))")
         # running: what it is doing now, and for how long
@@ -346,7 +348,7 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
         page.eval("document.querySelector('.act-all').click()")
         page.wait_for("!document.querySelector('.act-card') && "
                       "document.querySelector('.act-empty h3')?.textContent === 'All caught up'")
-        assert page.eval("$('inbox').querySelector('.badge').textContent") == "1"
+        assert page.eval(badges) == [["1", "Running: 1"]]
         assert not page.exceptions
     finally:
         c.busy = False

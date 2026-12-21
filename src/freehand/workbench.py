@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, dashboard, limits, projects, session, workbench_state
+from freehand import __version__, attachments, dashboard, limits, projects, safepath, session, workbench_state
 from freehand.runtime import auth
 from freehand.runtime.jobs import JobError
 from freehand.terminals import Terminal
@@ -90,10 +90,45 @@ def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
 
 
 GIT = [*session.GIT, "-c", "credential.interactive=false"]
+# What reading a repository never needs, and what its own config could otherwise make a read start: hooks (a status
+# that refreshes the index runs post-index-change), a signature check (log.showSignature runs gpg.program), an
+# external diff. A refresh only reads, so it takes no optional lock and writes no index either.
+READ_ONLY = ["--no-optional-locks", "-c", f"core.hooksPath={os.devnull}", "-c", "log.showSignature=false"]
 
 
 def git(cwd: Path, *args: str, timeout: int = 20) -> str:
+    """Git for what the person asked for (commit, push, merge...): their hooks, signing and credentials apply."""
     return run(cwd, [*GIT, *args], timeout)
+
+
+def filters(cwd: Path) -> list[str]:
+    """The content filters Git is configured with here (`filter.<name>.clean/smudge/process`), from any config file."""
+    try:
+        out = subprocess.run([*GIT, "config", "-z", "--includes", "--get-regexp", r"^filter\."], cwd=cwd,
+                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                             timeout=5, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = set()
+    for entry in out.stdout.split("\0"):
+        key = entry.split("\n", 1)[0]
+        if key.startswith("filter.") and key.count(".") >= 2:
+            names.add(key[len("filter."):key.rindex(".")])
+    return sorted(names)
+
+
+def no_filters(names: list[str]) -> list[str]:
+    return [arg for name in names for var, value in (("clean", ""), ("smudge", ""), ("process", ""),
+                                                      ("required", "false"))
+            for arg in ("-c", f"filter.{name}.{var}={value}")]
+
+
+def read_git(cwd: Path, *args: str, timeout: int = 20, names: list[str] | None = None) -> str:
+    """Git that only reads, for what the panels show by themselves (opening, switching, refreshing): no command the
+    repository's config names is run. Content filters are turned off, so a file one of them would have to convert
+    may look changed; git_status() marks such files as not checked rather than guess."""
+    names = filters(cwd) if names is None else names
+    return run(cwd, [*GIT, *READ_ONLY, *no_filters(names), *args], timeout)
 
 
 def in_related_worktree(cwd: Path, path: Path) -> bool:
@@ -128,12 +163,15 @@ def in_related_worktree(cwd: Path, path: Path) -> bool:
 
 
 def git_root(cwd: Path) -> Path:
-    return Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+    return Path(read_git(cwd, "rev-parse", "--show-toplevel", names=[]).strip()).resolve()
 
 
-def git_status(cwd: Path) -> dict:
-    root = git_root(cwd)
-    fields = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal").split("\0")
+def status_rows(root: Path, names: list[str]) -> list[dict]:
+    """`git status`, read only. Submodules are compared by the commit they are at, not by running a status in each
+    (their own config is not read). A changed file whose attributes name a filter that was turned off is marked
+    `unchecked`: it may not really have changed."""
+    fields = read_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty",
+                      names=names).split("\0")
     rows = []
     while fields:
         row = fields.pop(0)
@@ -141,23 +179,67 @@ def git_status(cwd: Path) -> dict:
             continue
         old = fields.pop(0) if row[0] in "RC" or row[1] in "RC" else None
         rows.append({"index": row[0], "worktree": row[1], "path": row[3:], "from": old})
-    branch = git(root, "branch", "--show-current").strip()
-    branches = git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
+    if names and rows:
+        wanted, filtered = set(names), set()
+        paths = [r["path"] for r in rows]
+        for i in range(0, len(paths), 200):
+            out = read_git(root, "check-attr", "-z", "filter", "--", *paths[i:i + 200], names=names).split("\0")
+            filtered |= {out[j] for j in range(0, len(out) - 2, 3) if out[j + 2] in wanted}
+        for r in rows:
+            r["unchecked"] = r["path"] in filtered and r["worktree"] not in "?D"
+    return rows
+
+
+def push_target(root: Path, branch: str, names: list[str] | None = None) -> tuple[str, str] | None:
+    """(remote, remote ref) a push of *branch* that has an upstream goes to: the remote Git pushes to
+    (branch.<name>.pushRemote, remote.pushDefault, else its upstream's remote), and there the branch it tracks
+    when that is the upstream's remote, else the same name. Freehand pushes exactly this one refspec, so it is also
+    what the person is shown before confirming. None without an upstream."""
+    if not branch or branch.startswith("-"):
+        return None
+
+    def config(key: str) -> str:
+        try:
+            return read_git(root, "config", "--get", key, names=[]).strip()
+        except WorkbenchError:
+            return ""
+
+    upstream_remote = config(f"branch.{branch}.remote")
+    if not upstream_remote or upstream_remote == ".":
+        return None
+    remote = config(f"branch.{branch}.pushRemote") or config("remote.pushDefault") or upstream_remote
+    merge = config(f"branch.{branch}.merge")
+    ref = merge if remote == upstream_remote and merge.startswith("refs/heads/") else f"refs/heads/{branch}"
+    return remote, ref
+
+
+def git_status(cwd: Path) -> dict:
+    root = git_root(cwd)
+    names = filters(root)
+    rows = status_rows(root, names)
+
+    def read(*args: str) -> str:
+        return read_git(root, *args, names=[])        # refs and history only: no file contents are converted
+
+    branch = read("branch", "--show-current").strip()
+    branches = read("for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
     worktrees = []
-    for block in git(root, "worktree", "list", "--porcelain").strip().split("\n\n"):
+    for block in read("worktree", "list", "--porcelain").strip().split("\n\n"):
         entry = dict(line.partition(" ")[::2] for line in block.splitlines())
         if entry.get("worktree"):
             worktrees.append(entry)
-    log = git(root, "log", "-30", "--format=%h%x09%an%x09%ar%x09%s") if branches else ""
+    log = read("log", "-30", "--format=%h%x09%an%x09%ar%x09%s") if branches else ""
     upstream, ahead, behind = "", 0, 0
     try:
-        upstream = git(root, "rev-parse", "--abbrev-ref", "@{upstream}").strip()
-        ahead, behind = map(int, git(root, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
+        upstream = read("rev-parse", "--abbrev-ref", "@{upstream}").strip()
+        ahead, behind = map(int, read("rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
     except WorkbenchError:
         pass
+    target = push_target(root, branch, names) if upstream else None
     return {"root": str(root), "branch": branch, "branches": branches, "files": rows, "log": log,
             "upstream": upstream, "ahead": ahead, "behind": behind, "worktrees": worktrees,
-            "remotes": git(root, "remote").splitlines(), "stashes": git(root, "stash", "list").splitlines()}
+            "push_to": f"{target[0]}/{target[1][len('refs/heads/'):]}" if target else "",
+            "remotes": read("remote").splitlines(), "stashes": read("stash", "list").splitlines()}
 
 
 def endpoint(value: Any) -> str:
@@ -213,7 +295,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
 ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
             "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "handoff",
-            "context_window", "max_output_tokens", "model_options", "service_tier", "web"}
+            "context_window", "max_output_tokens", "image_max_bytes", "model_options", "service_tier", "web"}
 
 
 def validate_advanced(values: dict) -> None:
@@ -258,9 +340,13 @@ def validate_advanced(values: dict) -> None:
                     "Service tier must be a nonempty name, or null to leave it unspecified.")
         elif key in ("context_window", "max_output_tokens"):
             require(type(value) is int and 1 <= value <= 100_000_000, f"Invalid {key} token limit.")
+        elif key == "image_max_bytes":
+            require(type(value) is int and attachments.OUTPUT_MIN <= value <= attachments.OUTPUT_MAX,
+                    "Invalid image byte limit.")
         elif key == "model_options":
             require(isinstance(value, dict) and len(value) <= 200, "Model options must be an object of model IDs.")
-            allowed = {"context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier"}
+            allowed = {"context_window", "max_output_tokens", "image_max_bytes", "reasoning_effort",
+                       "request_extra", "service_tier"}
             for model, options in value.items():
                 require(isinstance(model, str) and 0 < len(model) <= 1000 and isinstance(options, dict)
                         and set(options) <= allowed, "Invalid model options.")
@@ -554,7 +640,7 @@ class Workbench:
         if action == "git-commit":
             revision = data.get("commit", "")
             require(isinstance(revision, str) and re.fullmatch(r"[a-fA-F0-9]{4,64}", revision), "Invalid commit ID.")
-            patch = git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
+            patch = read_git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
@@ -569,8 +655,8 @@ class Workbench:
                 except UnicodeError:
                     patch = "Binary file. Open the file preview instead."
             else:
-                patch = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                            *(["--cached"] if staged else []), "--", path)
+                patch = read_git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                 "--ignore-submodules=dirty", *(["--cached"] if staged else []), "--", path)
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
         if action == "terminals":
             return {"items": [t.read(int(data.get("after") or 0)) for t in self.terminals.values()
@@ -641,7 +727,8 @@ class Workbench:
               "This workspace is still owned by sessions (including Trash). Restore or remove them first.",
                     409)
             self.idle_folder(path, terminals=True)
-            shutil.rmtree(path)
+            # By its own name under the folder, not the resolved path: a link there is removed, never followed.
+            safepath.remove(root, root / path.name)
             return {"ok": True}
         if action == "purge":
             name = data.get("id")
@@ -649,7 +736,9 @@ class Workbench:
             require(data.get("confirm") == name, "Type the session ID to permanently delete it.")
             path = inside(auth.home() / "trash", name)
             require((path / "session.json").is_file(), "Not a session.")
-            shutil.rmtree(path)
+            trash = auth.home() / "trash"
+            require(not (trash / name).is_symlink(), "Not a session.")
+            safepath.remove(trash, trash / name)
             return {"ok": True}
         if action == "endpoint-key":
             name, key = data.get("name"), data.get("key")
@@ -814,11 +903,12 @@ class Workbench:
                 if operation in ("commit-all", "commit-push"):
                     out = gitflow.commit_all(root, data.get("message"))
                 if operation in ("commit-push", "push-auto"):
-                    out += gitflow.push(root)
+                    out += gitflow.push(root, expect=data.get("expect"))
                 if operation == "create-pr":
                     if isinstance(data.get("message"), str) and data["message"].strip():
                         out = gitflow.commit_all(root, data["message"])
-                    return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or "")),
+                    return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or ""),
+                                                expect=data.get("expect")),
                             "commit": out}
                 if operation == "merge-back":
                     return gitflow.merge_back(root)
@@ -849,13 +939,11 @@ class Workbench:
             elif operation in ("fetch", "pull", "push"):
                 require(data.get("confirm") is True, "Confirm the remote operation.")
                 extra = ["--ff-only"] if operation == "pull" else []
-                if operation == "push" and data.get("upstream"):
-                    remote = str(data["upstream"])
-                    require(remote in git(root, "remote").splitlines(), "Choose a configured remote.")
-                    branch = git(root, "branch", "--show-current").strip()
-                    require(branch, "Switch to a branch before setting its upstream.")
-                    extra = ["--set-upstream", remote, branch]
-                out = git(root, operation, *extra, timeout=120)
+                if operation == "push":
+                    from freehand import gitflow
+                    out = gitflow.push(root, upstream=data.get("upstream") or None, expect=data.get("expect"))
+                else:
+                    out = git(root, operation, *extra, timeout=120)
             elif operation in ("switch", "branch", "merge", "worktree-add"):
                 git(root, "check-ref-format", "--branch", ref)
                 require(not ref.startswith("-"), "Invalid branch.")

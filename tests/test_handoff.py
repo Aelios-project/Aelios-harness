@@ -333,6 +333,36 @@ def test_automatic_handoff_uses_78_percent_and_keeps_new_question(tmp_path):
         server.close()
 
 
+def test_rejected_handoff_restores_history_and_stops_without_writing_another_letter(tmp_path):
+    # As after compaction: a letter replaced the history, so retrying the restored one would pay for another letter.
+    error = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                                                   "message": "messages.1.content: invalid type"}})
+    server = FakeAnthropic([[anthropic_text(LETTER)], ("error", 400, error)])
+    try:
+        agent, mod = make_agent(tmp_path, server.url, provider=providers.ANTHROPIC, context_window=500)
+        thinking = {"type": "thinking", "thinking": "weighing the answer", "signature": "c2ln"}
+        agent.items[-1] = {"role": "assistant", "content": [thinking, anthropic_text("latest answer")]}
+        agent.items.append({"role": "user", "content": [{"type": "text", "text": "brand new question"}]})
+        agent.save_transcript()
+        original = copy.deepcopy(agent.items)
+        status, reason = agent.run_turn(interactive=True)
+        assert status == "error" and "Restored the original" in reason and "invalid type" in reason
+        assert len(server.requests) == 2
+        sent = json.dumps(server.requests[1]["messages"], ensure_ascii=False)
+        # Thinking is bound to the replaced prefix: the kept turns go without it, the archive keeps it.
+        assert h.PREFIX[:40] in sent and "latest answer" in sent and "weighing the answer" not in sent
+        assert agent.items == original == transcript(agent.h) and not agent.edited_pending
+        archive, = agent.out_dir.glob("handoff-*.json")
+        assert json.loads(archive.read_text())["items"] == original
+        records = [json.loads(line) for line in (agent.log_dir / "journal.jsonl").read_text().splitlines()]
+        assert [r["kind"] for r in records if r.get("kind") in ("handoff", "transcript_revert")] == [
+            "handoff", "transcript_revert"]
+        assert [r["reason"] for r in records if r.get("kind") == "transcript_revert"] == ["handoff"]
+        assert "rejected the handoff letter" in reason
+    finally:
+        server.close()
+
+
 def test_overflow_handoff_retries_once_with_chat_provider(tmp_path):
     server = FakeChat([
         ("error", 400, json.dumps({"error": {"message": "prompt is too long"}})),

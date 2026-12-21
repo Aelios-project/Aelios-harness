@@ -770,11 +770,11 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         page.wait_for("Array.isArray(view.models) && view.models.length && document.querySelector('.pop.models')")
         page.eval(f"[...document.querySelectorAll('.pop.models .model-list button')]"
                   f".find(b => b.title === '{model}').click()")
-        page.wait_for(f"!document.querySelector('.pop') && $('model').title.startsWith('{model}')")
+        page.wait_for(f"$('model').title.startsWith('{model}') && document.querySelector('.model-list .current')"
+                      f"?.title === '{model}'")
 
     def offered(model):
-        page.eval("$('model').click()")
-        page.wait_for("document.querySelector('.pop.models')")
+        assert page.eval("Boolean(document.querySelector('.pop.models'))")
         shown = page.eval(seg), page.eval("document.querySelector('.pop.models .efforts').textContent")
         e2e._press(page, "Escape", 27)
         page.wait_for("!document.querySelector('.pop')")

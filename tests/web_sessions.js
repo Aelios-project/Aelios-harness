@@ -14,7 +14,7 @@ function browser(render = false) {
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
   const node = { focus() {}, classList };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, window: {freehandAuthHeaders: () => ({})},
+    view, input, console, setTimeout, clearTimeout, changedTimer: 0, window: {freehandAuthHeaders: () => ({})},
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
@@ -29,21 +29,24 @@ function browser(render = false) {
     },
     history: { replaceState(_a, _b, path) { hash = path; }, pushState(_a, _b, path) { hash = path; } },
     location: { pathname: "/" },
-    log: { classList, replaceChildren(...nodes) { visible = nodes; }, append(...nodes) { visible.push(...nodes); },
+    log: { classList, replaceChildren(...nodes) { visible = nodes[0]?.children || nodes; },
+           append(...nodes) { visible.push(...nodes); },
            querySelector() { return null; }, querySelectorAll() { return []; } },
     welcome: () => "welcome", drawThumbs() {}, grow() {}, setWorking() {}, closeDrawer() {}, hidePopup() {},
     markSeen() {}, drawSessions() {}, refreshChanged() {}, applyTheme() {}, drawModel() {}, drawRetry() {},
     atWork: (state) => Boolean(state && (state.busy || state.elsewhere)), URLSearchParams,
     closeBlocks() {}, endGroup() {}, foldTurn() {}, toBottom() {}, ensureLive() {}, foldLive() {},
     nearBottom: () => true, syncLatest() {}, syncOutbox() {}, removeWaiting() {}, pendingAttachments: () => [],
-    add(node) { visible.push(node); return node; },
+    add(node) { (view.replayRoot?.children || visible).push(node); return node; },
     userNode(event) { return { ...event, dataset: {}, classList }; },
     setState(state) { view.state = state; }, syncModels() {},
     setChanges(data) { view.changes = data; },
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
+    findAgain() {},
     drawHistory(events) { visible = Array.from(events); },
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
-    document: { querySelector() { return null; } },   // no menu is open over the page
+    document: { querySelector() { return null; },
+      createDocumentFragment: () => ({ children: [], querySelectorAll: () => [] }) },   // no menu is open over the page
     dialog: { open: false }, notice() {}, guard: (fn) => (...args) => fn(...args),
     addEventListener() {}, backlog: { at: -1 },
     // the page's motion, which this stand-in for it does without
@@ -68,7 +71,7 @@ function browser(render = false) {
   const data = (id, cwd = "/work", busy = false) => ({ state: { id, cwd, busy }, history: render ? [] : [id],
                                                        asset_ticket: "test-ticket" });
   async function answer(id, cwd = "/work", busy = false) {
-    request(`/api/sessions/${id}`).resolve(data(id, cwd, busy));
+    request(`/api/sessions/${id}?history=recent`).resolve(data(id, cwd, busy));
     await tick();
   }
   function greet(stream, id, busy = false) {
@@ -190,7 +193,7 @@ const cases = {
     const b = browser(true);
     const message = { type: "user", text: "Show me directly.", n: 0 };
     const pending = b.context.openSession("A");
-    b.request("/api/sessions/A").resolve({ ...b.data("A"), history: [message] });
+    b.request("/api/sessions/A?history=recent").resolve({ ...b.data("A"), history: [message] });
     await tick();
     const stream = b.streams.at(-1);
     b.greet(stream, "A");
@@ -235,7 +238,7 @@ const cases = {
   async same_session_race() {
     const b = browser();
     const first = b.context.openSession("A");
-    const older = b.request("/api/sessions/A");
+    const older = b.request("/api/sessions/A?history=recent");
     await b.open("A");
     older.resolve(b.data("A", "/work", true));
     await tick();
@@ -246,7 +249,11 @@ const cases = {
   async stale_events() {
     const b = browser();
     const old = await b.open("A", true);
+    let refreshed = false;
+    b.context.changedTimer = setTimeout(() => { refreshed = true; }, 0);
     const pending = b.context.openSession("B");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(refreshed, false, "switching must cancel A's pending changes refresh before B loads");
     old.emit({ type: "tool_start", args: { command: "from A while B loads" } });
     assert.equal(b.shown.length, 1, "old events must be ignored as soon as switching starts");
     await b.answer("B");
@@ -296,7 +303,7 @@ const cases = {
     let failure = null;
     const pending = b.context.openSession("A").catch((err) => { failure = err; });
     await b.open("B");
-    b.request("/api/sessions/A").reject(new Error("A no longer exists"));
+    b.request("/api/sessions/A?history=recent").reject(new Error("A no longer exists"));
     await pending;
     assert.equal(failure, null, "an obsolete request must not show an error over the current session");
     assert.equal(b.view.session, "B");

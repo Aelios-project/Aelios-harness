@@ -111,6 +111,40 @@ def test_real_sips_resize_meets_edge_and_byte_limits(tmp_path):
     assert media.image_mime(prepared.data) in ("image/png", "image/jpeg")
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Pillow 13 is installed only on Python 3.11+")
+def test_pillow_resizes_when_neither_sips_nor_imagemagick_is_installed(tmp_path, monkeypatch):
+    import random
+    from io import BytesIO
+    from PIL import Image
+    monkeypatch.setattr(media.shutil, "which", lambda name: None)
+    store = media.MediaStore(tmp_path / "media")
+    wide = store.prepare(png_bytes(2400, 1200))
+    assert wide.resized and media.image_mime(wide.data) == "image/png"
+    assert (wide.width, wide.height) == (media.MAX_EDGE, media.MAX_EDGE // 2)
+    # Noise stays over the byte cap as a PNG at the right size: it is sent as a smaller JPEG instead.
+    out = BytesIO()
+    Image.frombytes("RGB", (1500, 1000), random.Random(7).randbytes(1500 * 1000 * 3)).save(out, "PNG")
+    noisy = store.prepare(out.getvalue(), shrinker=lambda data, edge, size: media.shrink_image(data, edge, 1_000_000))
+    assert media.image_mime(noisy.data) == "image/jpeg" and len(noisy.data) <= 1_000_000
+    assert max(noisy.width, noisy.height) <= media.MAX_EDGE
+    with pytest.raises(media.MediaError, match="Pillow"):
+        media.shrink_image(b"\x89PNG\r\n\x1a\n" + bytes(64), media.MAX_EDGE, media.SEND_MAX_BYTES)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Pillow 13 is installed only on Python 3.11+")
+def test_pillow_resizes_when_the_installed_tools_fail(monkeypatch):
+    def broken(*args):
+        raise media.MediaError("sips could not resize the image")
+    monkeypatch.setattr(media.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(media, "_sips_resize", broken)
+    monkeypatch.setattr(media, "_magick_resize", broken)
+    out = media.shrink_image(png_bytes(2400, 1200), media.MAX_EDGE, media.SEND_MAX_BYTES)
+    assert media.image_mime(out) == "image/png"
+    # When Pillow cannot help either, the first tool's reason is reported.
+    with pytest.raises(media.MediaError, match="sips could not"):
+        media.shrink_image(b"\x89PNG\r\n\x1a\n" + bytes(64), media.MAX_EDGE, media.SEND_MAX_BYTES)
+
+
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("sips"), reason="macOS sips only")
 def test_agent_shrinks_direct_attachment_before_the_request(tmp_path):
     srv = FakeResponses([[say('Seen.<pic-summary n="1">A wide red image.</pic-summary>')]])

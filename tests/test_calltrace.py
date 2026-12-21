@@ -92,3 +92,27 @@ def test_removing_a_session_removes_its_trace(tmp_path):
     calltrace.Trace(calltrace.trace_dir(d)).put({"x": 1})
     assert cli.main(["sessions", "rm", d.name, "-y"]) == 0
     assert not d.exists() and not calltrace.trace_dir(d).exists()
+
+
+def test_removing_a_session_that_is_running_elsewhere_is_refused(tmp_path, capsys):
+    from freehand import cli, session
+    from freehand.runtime.agent import Agent
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.trace_dir(d)
+    calltrace.Trace(trace).put({"x": 1})
+    with Agent(d)._session_lock():
+        assert cli.main(["sessions", "rm", d.name, "-y"]) == 1
+        assert "working in that session" in capsys.readouterr().err
+        assert d.is_dir() and trace.is_dir()
+    assert cli.main(["sessions", "rm", d.name, "-y"]) == 0
+    assert not d.exists() and not trace.exists()
+
+
+def test_removing_a_session_without_confirmation_keeps_it(tmp_path, monkeypatch, capsys):
+    import io
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert cli.main(["sessions", "rm", d.name]) == 1
+    assert "nothing was deleted" in capsys.readouterr().err
+    assert d.is_dir()

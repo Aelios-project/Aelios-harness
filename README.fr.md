@@ -191,8 +191,22 @@ score avec GPT-6 Sol (Codex 34.9% contre 29.2%), Claude Sonnet 5.5 (Claude Code 
 DeepSeek V4.1 Flash (DeepSeek Harness 28.9% contre 23.8%). Freehand est conçu pour les modèles de pointe ; avec un
 modèle plus petit, le harnais officiel de ce modèle vous conviendra peut-être mieux.
 
-Les autres systèmes de référence, les études d'ablation et les analyses figurent dans l'article ;
-[docs/benchmarks.md](docs/benchmarks.md) explique comment exécuter les benchmarks avec Freehand.
+Les autres systèmes de référence, les études d'ablation et les analyses figurent dans l'article.
+
+### Exécuter les benchmarks
+
+**Pour les benchmarks, utilisez le moteur d'exécution de Freehand en mode non interactif.** Il utilise la même boucle
+d'agent et le même prompt système de base que la version interactive, sans demander au modèle de décrire les commandes
+à l'utilisateur. Les messages de progression et les suggestions de questions de suivi sont désactivés par défaut.
+
+- **Benchmarks basés sur Harbor :** Utilisez l'[adaptateur Harbor](docs/benchmarks.md#using-harbor) intégré.
+- **Autres frameworks d'évaluation :** Lancez le [moteur de Freehand](src/freehand/runtime/) directement dans
+  l'environnement de la tâche. Avec l'API Responses par défaut, Python 3.9 ou ultérieur et sa bibliothèque standard
+  suffisent.
+- **Automatisation simple :** Utilisez `freehand -p` pour exécuter des tâches sans interaction avec votre configuration
+  locale.
+
+Pour l'installation et la configuration, consultez [Exécuter les benchmarks](docs/benchmarks.md).
 
 ## Modèles et fournisseurs
 
