@@ -4,8 +4,9 @@ Images are content-addressed by their original bytes under $FREEHAND_HOME/media.
 32-hex key stays stable whether the model opens a path again or reopens the key.
 Only the prepared copy is sent to a model; the original never enters a transcript.
 
-Standard library only, Python 3.9+. Resizing uses macOS sips, with ImageMagick as
-an optional fallback. Tests can inject a resizer and stay portable.
+Standard library only, Python 3.9+. Resizing uses macOS sips, then ImageMagick, then
+Pillow where the interfaces installed it for their own attachment optimisation
+(Python 3.11+); it is imported only then. Tests can inject a resizer and stay portable.
 """
 from __future__ import annotations
 
@@ -17,8 +18,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -350,18 +353,62 @@ def _magick_resize(data: bytes, mime: str, max_edge: int, max_bytes: int) -> byt
         raise MediaError(f"image could not be reduced to {max_bytes:,} bytes with ImageMagick")
 
 
+def _pillow_resize(data: bytes, mime: str, max_edge: int, max_bytes: int) -> bytes:
+    # Pillow 13 requires Python 3.11; never use an older decoder left in a 3.10 environment (as attachments.py).
+    if sys.version_info < (3, 11):
+        raise MediaError("no image resizer is available (sips, ImageMagick or Pillow); an oversized image was not sent")
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise MediaError("no image resizer is available (sips, ImageMagick or Pillow); "
+                         "an oversized image was not sent") from None
+    try:
+        with Image.open(BytesIO(data), formats=("PNG", "JPEG", "GIF", "WEBP")) as source:
+            if source.width * source.height > 40_000_000:
+                raise MediaError("image has too many pixels to resize (limit 40 MP)")
+            source.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            image = ImageOps.exif_transpose(source)
+            jpeg = mime == "image/jpeg"
+            image = image.convert("RGB" if jpeg else "RGBA")
+            out = BytesIO()
+            if jpeg:
+                image.save(out, "JPEG", quality=85)
+            else:
+                image.save(out, "PNG", optimize=True)
+            if out.tell() <= max_bytes:
+                return out.getvalue()
+            # As with sips: a noisy PNG can stay over the byte cap at the right size; a JPEG is smaller.
+            flat = image.convert("RGB")
+            for edge in (max(flat.size), 1280, 1024, 768):
+                copy = flat.copy()
+                copy.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                for quality in (80, 65, 50, 35):
+                    out = BytesIO()
+                    copy.save(out, "JPEG", quality=quality)
+                    if out.tell() <= max_bytes:
+                        return out.getvalue()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        if isinstance(exc, MediaError):
+            raise
+        raise MediaError(f"image could not be resized with Pillow ({exc.__class__.__name__})") from None
+    raise MediaError(f"image could not be reduced to {max_bytes:,} bytes with Pillow")
+
+
 def shrink_image(data: bytes, max_edge: int, max_bytes: int) -> bytes:
     """Shrink with an available local tool. Never send an oversized fallback."""
     mime = image_mime(data)
     if not mime:
         raise MediaError("not a supported image")
+    magick = bool(shutil.which("magick") or shutil.which("convert"))
     if shutil.which("sips"):
         try:
             return _sips_resize(data, mime, max_edge, max_bytes)
         except MediaError:
-            if not (shutil.which("magick") or shutil.which("convert")):
+            if not magick:
                 raise
-    return _magick_resize(data, mime, max_edge, max_bytes)
+    if magick:
+        return _magick_resize(data, mime, max_edge, max_bytes)
+    return _pillow_resize(data, mime, max_edge, max_bytes)
 
 
 # ---- pic-summary parsing and one-time image folding ------------------------------------------------------------- #
