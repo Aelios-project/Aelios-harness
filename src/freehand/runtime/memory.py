@@ -1237,7 +1237,7 @@ class MemoryStore:
         where = "enabled = 1" + (" AND " + clause if clause else "")
         with self._lock:
             rows = self.conn.execute(
-                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE {where} ORDER BY priority ASC, updated_at DESC",
+                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE {where} ORDER BY priority ASC, updated_at DESC, id ASC",
                 params).fetchall()
         core = self.get_core()
         candidates = []
@@ -1783,6 +1783,10 @@ def _escape_attr(value: str) -> str:
             .replace("\r", " ").replace("\n", " "))
 
 
+# How many entries that did not fit the note names.
+DROPPED_NAMED = 20
+
+
 def format_context(result: dict[str, Any]) -> str:
     """One stable model-visible note. Dynamic hit counters and timestamps are deliberately omitted, and the entries go
     in an order of their own: the same set of entries gives the same text, whichever of them matched best this time."""
@@ -1793,11 +1797,16 @@ def format_context(result: dict[str, Any]) -> str:
         attrs = " ".join(f'{key}="{_escape_attr(str(entry.get(key) or ""))}"'
                          for key in ("id", "name", "scope"))
         lines.extend([f"<entry {attrs}>", _escape_context_text(str(entry.get("content") or "")), "</entry>"])
-    dropped = sorted(result.get("dropped") or [], key=lambda entry: entry["id"])
+    dropped = result.get("dropped") or []
     if dropped:
-        lines.append("These entries also match but did not fit; read one with get_entry when it is relevant:")
-        lines.extend(f'- {_escape_attr(clean_memory_label(str(entry["name"])))} (id {_escape_attr(str(entry["id"]))})'
-                     for entry in dropped)
+        # The closest ones, in an order that stays put. One line each: a stored name cannot start a line of its own.
+        named = sorted(dropped[:DROPPED_NAMED], key=lambda entry: entry["id"])
+        more = f" ({len(dropped) - len(named)} more not listed)" if len(dropped) > len(named) else ""
+        lines.append(f"These entries did not fit{more}; read one with get_entry when it is relevant:")
+        for entry in named:
+            name, entry_id = (_escape_attr(" ".join(clean_memory_label(str(entry[key])).split()))
+                              for key in ("name", "id"))
+            lines.append(f"- {name[:80]} (id {entry_id})")
     lines.append("</aelios-memory>")
     return "\n".join(lines)
 

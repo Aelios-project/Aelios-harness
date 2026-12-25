@@ -45,6 +45,24 @@
       "kept": ["放得下"], "dropped": ["太长"]
     },
     {
+      "name": "with nothing else between them, the newer entry goes first, however often the older was shown",
+      "budget": 40, "recent": ["发版"],
+      "entries": [
+        { "name": "旧", "length": 30, "keywords": ["发版"], "hits": 50, "updated": "2026-01-01T00:00:00.000Z" },
+        { "name": "新", "length": 30, "keywords": ["发版"], "hits": 0, "updated": "2026-02-01T00:00:00.000Z" }
+      ],
+      "kept": ["新"], "dropped": ["旧"]
+    },
+    {
+      "name": "no budget: the core alone, and the entries are still named",
+      "core": 20, "budget": 0, "recent": ["发版"],
+      "entries": [
+        { "name": "常驻", "length": 10, "constant": true, "priority": 1, "hits": 0 },
+        { "name": "发版步骤", "length": 10, "keywords": ["发版"], "hits": 0 }
+      ],
+      "kept": [], "dropped": ["常驻", "发版步骤"]
+    },
+    {
       "name": "everything that fits is there, best match first",
       "budget": 6000, "recent": ["主题和壁纸"],
       "entries": [
