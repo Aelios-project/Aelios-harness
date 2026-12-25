@@ -1,0 +1,57 @@
+{
+  "about": "What `context` keeps when entries do not all fit. Aelios-lite and Aelios-harness each carry this file and must both pass it; change the two copies together.",
+  "cases": [
+    {
+      "name": "the entry that matches best stays, however often another was shown",
+      "budget": 40, "recent": ["住户的头像和三个点，还有主题放哪"],
+      "entries": [
+        { "name": "常用", "length": 30, "keywords": ["住户"], "hits": 50 },
+        { "name": "对题", "length": 30, "keywords": ["头像", "三个点", "主题"], "hits": 0 }
+      ],
+      "kept": ["对题"], "dropped": ["常用"]
+    },
+    {
+      "name": "with as many matches, the longer trigger is the closer one",
+      "budget": 40, "recent": ["GitHub 推不上去，看看 git"],
+      "entries": [
+        { "name": "泛", "length": 30, "keywords": ["git"], "hits": 9 },
+        { "name": "准", "length": 30, "keywords": ["GitHub 推"], "hits": 0 }
+      ],
+      "kept": ["准"], "dropped": ["泛"]
+    },
+    {
+      "name": "a long core takes no room from the entries",
+      "core": 5000, "budget": 100, "recent": ["发版"],
+      "entries": [{ "name": "发版步骤", "length": 90, "keywords": ["发版"], "hits": 0 }],
+      "kept": ["发版步骤"], "dropped": []
+    },
+    {
+      "name": "constants take their room first, then priority decides",
+      "budget": 60, "recent": ["发版，同步，推送"],
+      "entries": [
+        { "name": "三个词", "length": 30, "keywords": ["发版", "同步", "推送"], "priority": 100, "hits": 5 },
+        { "name": "优先", "length": 30, "keywords": ["发版"], "priority": 10, "hits": 0 },
+        { "name": "常驻", "length": 30, "constant": true, "priority": 200, "hits": 0 }
+      ],
+      "kept": ["优先", "常驻"], "dropped": ["三个词"]
+    },
+    {
+      "name": "one entry too long for the budget does not take the others with it",
+      "budget": 50, "recent": ["主题和壁纸"],
+      "entries": [
+        { "name": "太长", "length": 80, "keywords": ["主题", "壁纸"], "hits": 0 },
+        { "name": "放得下", "length": 40, "keywords": ["主题"], "hits": 0 }
+      ],
+      "kept": ["放得下"], "dropped": ["太长"]
+    },
+    {
+      "name": "everything that fits is there, best match first",
+      "budget": 6000, "recent": ["主题和壁纸"],
+      "entries": [
+        { "name": "一个词", "length": 30, "keywords": ["主题"], "hits": 80 },
+        { "name": "两个词", "length": 30, "keywords": ["主题", "壁纸"], "hits": 0 }
+      ],
+      "kept": ["两个词", "一个词"], "dropped": []
+    }
+  ]
+}

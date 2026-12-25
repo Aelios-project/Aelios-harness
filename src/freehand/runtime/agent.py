@@ -1171,7 +1171,7 @@ class Agent:
                 recent_text=recent, budget=self._memory_options().get("context_budget", 6000),
                 scope=self._memory_scope())
             note = (_memory.format_context(result)
-                    if str(result.get("core") or "").strip() or result.get("entries") else "")
+                    if str(result.get("core") or "").strip() or result.get("entries") or result.get("dropped") else "")
         except Exception as exc:  # noqa: BLE001 - memory never blocks the model call
             self.log(f"memory context skipped: {exc}")
             return False
@@ -1202,7 +1202,7 @@ class Agent:
         self._memory_note = note
         self.context_est = None
         self.journal("memory_context", entries=[item["entry"]["id"] for item in result.get("entries", [])],
-                     dropped=result.get("dropped", []), scope=self._memory_scope())
+                     dropped=[entry["id"] for entry in result.get("dropped", [])], scope=self._memory_scope())
         self.save_transcript()
         return True
 

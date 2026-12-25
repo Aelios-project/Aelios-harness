@@ -453,7 +453,9 @@ and benchmark sessions keep memory disabled. `core.md` and `entries/<title>.md` 
 ```
 
 Before each interactive model call, Aelios Harness injects one stable `<aelios-memory>` note containing `core.md` and
-the scope-matched constant or keyword entries that fit the character budget. `global` entries are visible everywhere;
+the scope-matched constant or keyword entries that fit the character budget. The budget covers the entries, not the
+core: constant entries go in first, then the ones whose keywords match the conversation best, and the note names any
+that did not fit so the model can read them with `get_entry`. `global` entries are visible everywhere;
 `project:<slug>` entries join them only when `project_scope` matches. The note never enters the visible chat archive.
 After successful turns, only visible user and assistant text is archived. Thinking, signatures, encrypted content,
 tool calls, tool results, images, provider IDs, memory notes and picture summaries are removed.
