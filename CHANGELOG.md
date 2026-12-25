@@ -24,6 +24,11 @@ All notable changes to Freehand are recorded here. The format follows
   unchanged, keeping existing local data and sign-ins.
 
 ### Fixed
+- White-box memory keeps the entries that match the conversation best when they do not all fit. It used to drop the ones
+  shown least often, so a new entry that was exactly on topic lost its place to old ones with common keywords, and a
+  long `core.md` could leave no room at all. `memory.context_budget` now covers the entries only, so with a long core the
+  same number lets in more than before. Up to 20 entries that did not fit are named in the note, and the note keeps its
+  text while the set of entries stays the same. Aelios Lite follows the same rule and shares its test cases.
 - Project memory now follows the folder a session runs in. Starting in a real folder creates or reuses its Project
   record, so `write_entry` and `/remember` default to `project:<slug>`; **No project** sessions stay `global`.
   Older sessions adopt their workdir's project on startup without moving existing global entries. The Memory /
