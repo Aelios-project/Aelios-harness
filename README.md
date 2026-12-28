@@ -22,7 +22,7 @@ FreeHand 的思路没变：给前沿模型一段很短的运行说明和一个 `
 | **后台任务** `job` | `bash` 超时后命令不会被杀，转成后台任务继续跑。模型用 `job` 列出任务、按游标读新增日志、停止进程组。重启后任务记录还在。 |
 | **图片** `read_image` | 图片只在当轮发给模型，之后折叠成带 32 位 key 的占位符，用 `<pic-summary>` 留下文字摘要。以后要再看，就用 key 重新打开。会话里原有的历史图片不折叠。 |
 | **交接信** `/handoff` | 上下文快满时（默认窗口的 78%），同一个模型按固定五段，用第一人称给下一个自己写一封信：目标与约束、已确认的事实、已完成改动、现场状态、下一步。写完后旧对话归档，只保留最近几轮原文。`/compact` 是它的别名。 |
-| **白盒记忆** | 与 [Aelios Lite](https://git.dan9.si/Aelios-project/Aelios-lite) 兼容的记忆库，默认在 `~/.freehand/memory`：`core.md` 加 `entries/*.md`，索引在 `.aelios-lite/index.db`。每轮自动注入核心和命中的条目。模型可以检索、写入、修改，每次改动都有历史。默认每 6 轮或空闲 3 分钟跑一次 `/remember`，把值得记的决定和偏好存下来。聊天只归档可见文字。 |
+| **白盒记忆** | 记忆库默认在 `~/.freehand/memory`：`core.md` 加 `entries/*.md`，索引在 `.aelios-lite/index.db`。每轮自动注入核心和命中的条目。模型可以检索、写入、修改，每次改动都有历史。默认每 6 轮或空闲 3 分钟跑一次 `/remember`，把值得记的决定和偏好存下来。聊天只归档可见文字。 |
 | **项目** | 类似 Claude Projects：一个文件夹，加上它的说明和共享资料。元数据放在 `~/.freehand/projects/<slug>/`，不进仓库。记忆按 `global` 和 `project:<slug>` 分作用域，跨项目读写会被拒绝。 |
 | **`edit` / `grep`** | `edit` 做精确、唯一匹配的文本替换，原子写入、可撤销。`grep` 用固定版本的 [sift-light](https://www.npmjs.com/package/sift-light) 做普通精确搜索，需要 Node.js 22.19+；不需要的话在配置里设 `"grep": false`。 |
 | **Aelios 外观** | Web 界面换成 Aelios 的星夜 / 晨雾主题，多了“今天”概览：正在跑的会话、下一次交接的位置、后台任务、交接记录、记忆和图片。交接信的正文和路径不会发到页面。 |
@@ -69,14 +69,6 @@ npm run app        # 构建 desktop/dist/mac-arm64/Freehand.app；`npm start` �
 ```
 
 更多见 [desktop/README.md](desktop/README.md)、[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)。
-
-### 共用一份记忆
-
-记忆库就是一个 Aelios Lite 目录。想让 Claude Code、Pi 等其他工具和它共用同一份记忆，把 Aelios Lite 的 stdio MCP 指向同一个目录即可：
-
-```bash
-node /path/to/Aelios-lite/bin/aelios-lite-mcp.mjs --vault ~/.freehand/memory
-```
 
 ## 开发
 
